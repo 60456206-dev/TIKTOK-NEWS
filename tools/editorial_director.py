@@ -249,7 +249,7 @@ def extract_story_metrics(
         metrics["cveSeverity"] = cve_m.group(1).upper()
 
     quant_matches = re.findall(
-        r"\b(\d+(?:[.,]\d+)?\s*(?:%|km/h|mph|nm|GHz|TFLOPS|TOPS|GB|TB|GW|MW|Gbps|Mbps|pisos|millones|billones|personas|pasajeros|satélites|vuelos|días|horas|minutos|segundos|ft|pies)|(?:Flight|Vuelo)\s+\d{1,4})\b",
+        r"\b(\d+(?:[.,]\d+)?\s*(?:%|°C|grados\s+Celsius|atmósferas|bares|decibelios|dB|km/h|mph|nm|GHz|kHz|TFLOPS|TOPS|GB|TB|GW|MW|Gbps|Mbps|pisos|millones|billones|personas|pasajeros|satélites|vuelos|años|días|horas|minutos|segundos|milisegundos|kilómetros|metros|G|ft|pies)|(?:Flight|Vuelo)\s+\d{1,4})\b",
         combined_metrics,
         re.IGNORECASE,
     )
@@ -804,6 +804,565 @@ def build_story_aware_shots(
     return shots
 
 
+STYLIZED_3D_NPC_STYLE_PREFIX = (
+    "Vertical 9:16, high-end stylized 3D educational animation in the style of Zack D. Films and modern Pixar-Unreal Engine 5 diorama cinema, "
+    "ultra-clean smooth 3D geometry with soft subsurface scattering, vivid studio global illumination and dramatic volumetric rim lighting, "
+    "expressive stylized 3D test-subject NPC character (smooth matte-porcelain stylized human figure with expressive eyes, clean athletic explorer suit adapting to the scenario, clear silhouette), "
+    "fantastical 3D environment and anatomical or mechanical cross-section cutaway view, smooth cinematic camera dolly and orbital motion, "
+    "shallow depth of field, no clutter, no HUD boxes, no on-screen text overlays, no watermarks. "
+)
+
+
+def is_edutainment_3d_mode(item_or_genre: Any = None, genre_label: str = "") -> bool:
+    """Detecta si el episodio pertenece al modo Edutainment 3D con NPC animado y edición limpia."""
+    if isinstance(item_or_genre, dict):
+        if str(item_or_genre.get("content_mode") or "").lower() == "edutainment_3d_npc":
+            return True
+        g_raw = str(item_or_genre.get("pillar") or item_or_genre.get("genre") or "")
+    else:
+        g_raw = str(item_or_genre or "")
+    combined = f"{g_raw} {genre_label}".upper()
+    return any(tag in combined for tag in ("E1_", "E2_", "E3_", "E4_", "EDUTAINMENT", "CIENCIA_CUERPO", "HISTORIA_SUPERVIVENCIA", "INGENIERIA_MENTE", "ESPACIO_PARADOJAS"))
+
+
+def _resolve_world_kind_for_edutainment(genre_label: str, news: Optional[Dict[str, Any]] = None) -> str:
+    if isinstance(news, dict) and news.get("world_kind"):
+        return str(news["world_kind"])
+    g = (genre_label or "").upper()
+    if "E2" in g or "HISTORIA" in g:
+        return "history_arena"
+    if "E3" in g or "INGENIERIA" in g or "MENTE" in g:
+        return "machine_core"
+    if "E4" in g or "ESPACIO" in g or "PARADOJA" in g:
+        return "cosmos_planet"
+    return "bio_cutaway"
+
+
+def build_edutainment_3d_shots(
+    style_prefix: str = STYLIZED_3D_NPC_STYLE_PREFIX,
+    title: str = "",
+    summary: str = "",
+    script: str = "",
+    genre_label: str = "E1_CIENCIA_CUERPO",
+    active_mode: str = "flow_primario",
+    dynamic_visuals: Optional[Dict[str, Any]] = None,
+    story_metrics: Optional[Dict[str, Any]] = None,
+    news_item: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Construye los 13 planos en modo Clean 3D Cinema (Estilizado Fantástico 3D con NPC animado):
+    - En `flow_primario`: 9 Planos Cinemáticos 3D en Google Flow (incluyendo SH01 Gancho 3D en t=0.0s)
+      + 4 Escenas 3D de Corte Interno / Escala nativas en Remotion (`Edutainment3DNpcStage`, 0 créditos, cero cajas de papel).
+    - En `flow_puro`: 13 Planos 100% Cinemáticos 3D en Google Flow.
+    """
+    is_full_flow = (active_mode == "flow_puro")
+    prefix = (style_prefix or STYLIZED_3D_NPC_STYLE_PREFIX).strip()
+    if not prefix.endswith("."):
+        prefix += "."
+    prefix += " "
+
+    ni = news_item or {}
+    world_kind = _resolve_world_kind_for_edutainment(genre_label, ni)
+    npc_suit = str(ni.get("npc_suit") or "sleek cobalt-and-white scientific test explorer suit")
+    npc_scenario = str(
+        ni.get("npc_scenario_en")
+        or f"expressive stylized 3D NPC character in {npc_suit} experiencing '{title}' inside a fantastical 3D cutaway environment"
+    )
+    title_clean = _clean_short(title or "fenómeno extremo verificado", 72)
+    metrics = dict(story_metrics or {})
+    vis_style = str(metrics.get("visualStyle") or ni.get("visual_style") or "").lower().strip()
+    is_blocky_scholar = vis_style == "blocky_scholar_cinema"
+    brick_plaque = str(metrics.get("brickPlaque") or ni.get("brick_plaque") or "").strip()[:24]
+    extracted_nums = list(metrics.get("extractedNumbers") or ni.get("extracted_numbers") or [])
+    m_primary = str(extracted_nums[0]).upper()[:22] if len(extracted_nums) >= 1 else str(metrics.get("heroValue") or "").upper()[:22]
+    m_secondary = str(extracted_nums[1]).upper()[:22] if len(extracted_nums) >= 2 else ""
+    source_badge = str(ni.get("verification_badge") or metrics.get("sourceTag") or "✓ DATO VERIFICADO").upper()[:36]
+
+    base_3d = [
+        {
+            "id": "SH01", "sec": "0-3.5s", "dur": 3.5, "ia_dur": "5s", "render_mode": "flow",
+            "type": "Gancho 3D Inmediato (NPC)",
+            "scene_variant": "hook_danger",
+            "action": f"Gancho visual inmediato en t=0s: el NPC 3D entra de lleno al escenario extremo de '{title_clean}'.",
+            "visual_en": f"Immediate dramatic opening shot: {npc_scenario}, expressive wide-eyed reaction, dynamic 3D camera push-in, vivid volumetric lighting.",
+            "fallback_en": f"Stylized 3D explorer NPC in {npc_suit} standing at the center of a dramatic glowing 3D simulation arena, fast cinematic dolly-in.",
+        },
+        {
+            "id": "SH02", "sec": "3.5-8s", "dur": 4.5, "ia_dur": "5s", "render_mode": "flow",
+            "type": "Escenario Fantástico 3D",
+            "scene_variant": "world_orbit",
+            "action": f"Plano general 3D revelando la escala colosal del entorno alrededor del NPC.",
+            "visual_en": f"Wide sweeping 3D orbital camera around the stylized 3D NPC in {npc_suit} inside a colossal fantastical 3D environment illustrating '{title_clean}', glowing depth fog and clean Unreal Engine 5 lighting.",
+            "fallback_en": f"Wide stylized 3D diorama view of explorer NPC surrounded by monumental glowing 3D structures and atmospheric light shafts.",
+        },
+        {
+            "id": "SH03", "sec": "8-13s", "dur": 5.0, "ia_dur": "5s", "render_mode": "infographic",
+            "type": "Corte Transversal 3D (Escáner)",
+            "scene_variant": "cutaway_scan",
+            "action": "Corte transversal 3D limpio mostrando el primer impacto físico sobre el NPC.",
+            "visual_en": f"Clean stylized 3D cross-section cutaway of {npc_scenario}, glowing internal scan plane revealing internal structure.",
+            "fallback_en": "Clean 3D cross-section cutaway diagram of stylized human figure with glowing scan rings.",
+            "floating_metric": m_primary,
+            "floating_label": "MAGNITUD REAL MEDIDA" if m_primary else "",
+        },
+        {
+            "id": "SH04", "sec": "13-17.5s", "dur": 4.5, "ia_dur": "5s", "render_mode": "flow",
+            "type": "Reacción Física del NPC 3D",
+            "scene_variant": "npc_closeup",
+            "action": "Plano medio-corto al NPC 3D sintiendo el cambio de fuerzas, presión o temperatura.",
+            "visual_en": f"Medium close-up stylized 3D animation of the expressive NPC in {npc_suit} reacting physically as shockwaves, particles or thermal gradients build around them in '{title_clean}'.",
+            "fallback_en": f"Medium close-up of expressive stylized 3D NPC reacting to glowing physical force waves in studio lighting.",
+        },
+        {
+            "id": "SH05", "sec": "17.5-22s", "dur": 4.5, "ia_dur": "5s", "render_mode": "flow",
+            "type": "Viaje al Interior 3D",
+            "scene_variant": "macro_dive",
+            "action": "La cámara 3D atraviesa la superficie hacia el interior microscópico o estructural.",
+            "visual_en": f"Seamless 3D macro camera dive passing from the stylized 3D NPC into a giant luminous internal cutaway world representing the mechanism of '{title_clean}', vivid depth of field.",
+            "fallback_en": "Seamless 3D macro camera flying into a glowing translucent anatomical and physical cross-section cavern.",
+        },
+        {
+            "id": "SH06", "sec": "22-26.5s", "dur": 4.5, "ia_dur": "5s", "render_mode": "flow",
+            "type": " Analogía Visual 3D con NPC",
+            "scene_variant": "analogy_action",
+            "action": "El NPC 3D interactúa a escala miniatura con el mecanismo físico para hacerlo intuitivo.",
+            "visual_en": f"Miniature stylized 3D NPC in {npc_suit} standing next to giant animated 3D physical components demonstrating the exact real-world analogy of '{title_clean}', Pixar-clean lighting.",
+            "fallback_en": f"Miniature stylized 3D NPC standing beside giant clean 3D physics objects demonstrating force and pressure.",
+        },
+        {
+            "id": "SH07", "sec": "26.5-31.5s", "dur": 5.0, "ia_dur": "5s", "render_mode": "flow",
+            "type": "Escalada Crítica 3D",
+            "scene_variant": "critical_escalation",
+            "action": "El entorno 3D alcanza su punto crítico alrededor del personaje.",
+            "visual_en": f"High-tension stylized 3D cinema shot: {npc_scenario} reaching peak physical intensity, glowing rim highlights, volumetric particles in slow motion.",
+            "fallback_en": "Dramatic slow-motion 3D diorama shot of stylized NPC braced against intense glowing energy and pressure rings.",
+        },
+        {
+            "id": "SH08", "sec": "31.5-36s", "dur": 4.5, "ia_dur": "5s", "render_mode": "flow",
+            "type": "Detalle Microscópico / Interno 3D",
+            "scene_variant": "micro_detail",
+            "action": "Macro 3D cristalino a células, moléculas, ondas o engranajes en acción.",
+            "visual_en": f"Ultra-clean 3D macro cutaway view of glowing internal cells, molecules or mechanical parts reacting during '{title_clean}', subsurface scattering and crisp lighting.",
+            "fallback_en": "Ultra-clean 3D macro animation of glowing translucent biological and physical structures under studio rim light.",
+        },
+        {
+            "id": "SH09", "sec": "36-41s", "dur": 5.0, "ia_dur": "5s", "render_mode": "flow",
+            "type": "Giro Científico 3D (Music Drop)",
+            "scene_variant": "twist_reveal",
+            "action": "Revelación visual 3D contra-intuitiva sincronizada con el Music Drop.",
+            "visual_en": f"Stunning 3D visual twist reveal: camera freezes and orbits 180 degrees around the stylized 3D NPC in {npc_suit} exposing the hidden scientific reason behind '{title_clean}'.",
+            "fallback_en": "Bullet-time 180-degree 3D camera orbit around stylized NPC frozen mid-action with glowing cross-section aura.",
+        },
+        {
+            "id": "SH10", "sec": "41-46.5s", "dur": 5.5, "ia_dur": "5s", "render_mode": "infographic",
+            "type": "Núcleo del Mecanismo 3D",
+            "scene_variant": "mechanism_core",
+            "action": "Simulación 3D limpia del principio físico que explica el giro.",
+            "visual_en": "Clean 3D simulation of the core physical mechanism with animated force vectors.",
+            "fallback_en": "Stylized 3D simulation core with glowing force rings.",
+            "floating_metric": m_secondary or m_primary,
+            "floating_label": "MECANISMO VERIFICADO" if (m_secondary or m_primary) else "",
+        },
+        {
+            "id": "SH11", "sec": "46.5-51.5s", "dur": 5.0, "ia_dur": "5s", "render_mode": "infographic",
+            "type": "Escala Comparativa 3D",
+            "scene_variant": "scale_compare",
+            "action": "Comparación visual limpia de escala con el NPC 3D en escena.",
+            "visual_en": "3D scale comparison stage with stylized NPC standing beside monumental phenomenon.",
+            "fallback_en": "Clean 3D scale arena with stylized NPC silhouette.",
+            "floating_metric": m_secondary if (m_secondary and m_secondary != m_primary) else "",
+            "floating_label": source_badge,
+        },
+        {
+            "id": "SH12", "sec": "51.5-57s", "dur": 5.5, "ia_dur": "5s", "render_mode": "flow",
+            "type": "Desenlace del NPC 3D",
+            "scene_variant": "resolution_wide",
+            "action": "Desenlace físico real del fenómeno con el NPC 3D en plano abierto.",
+            "visual_en": f"Cinematic stylized 3D aftermath shot of the NPC in {npc_suit} as the physical phenomenon of '{title_clean}' resolves under calm dramatic volumetric light.",
+            "fallback_en": f"Wide stylized 3D shot of explorer NPC in {npc_suit} looking across the luminous 3D diorama horizon.",
+        },
+        {
+            "id": "SH13", "sec": "57-62.5s", "dur": 5.5, "ia_dur": "5s", "render_mode": "infographic",
+            "type": "Cierre 3D en Loop Limpio",
+            "scene_variant": "loop_outro",
+            "action": "Cámara 3D retrocediendo suavemente cerrando el bucle visual sin tarjetas invasivas.",
+            "visual_en": "Slow 3D pullback camera from stylized NPC in luminous cosmic studio space.",
+            "fallback_en": "Clean 3D pullback finale with stylized NPC silhouette.",
+            "floating_metric": "",
+            "floating_label": source_badge,
+        },
+    ]
+
+    dyn_flow = (dynamic_visuals or {}).get("flow_shots") or {}
+    dyn_3d = (dynamic_visuals or {}).get("clean_3d_stages") or {}
+
+    shots: List[Dict[str, Any]] = []
+    total_base = len(base_3d)
+    for idx, s in enumerate(base_3d):
+        sid = s["id"]
+        mode = "flow" if is_full_flow else ("remotion" if is_blocky_scholar else s["render_mode"])
+        action = s["action"]
+        visual_en = s["visual_en"]
+        fallback_en = s["fallback_en"]
+        f_metric = str(s.get("floating_metric") or "")
+        f_label = str(s.get("floating_label") or "")
+
+        if sid in dyn_flow and isinstance(dyn_flow[sid], dict):
+            ov = dyn_flow[sid]
+            action = str(ov.get("action") or action).strip()
+            visual_en = str(ov.get("visual_en") or visual_en).strip()
+            fallback_en = str(ov.get("fallback_en") or fallback_en).strip()
+
+        if sid in dyn_3d and isinstance(dyn_3d[sid], dict):
+            st_ov = dyn_3d[sid]
+            if st_ov.get("floatingMetric") is not None:
+                f_metric = str(st_ov.get("floatingMetric") or "").strip()[:22]
+            if st_ov.get("floatingLabel") is not None:
+                f_label = str(st_ov.get("floatingLabel") or "").strip()[:36]
+
+        if is_blocky_scholar and not is_full_flow:
+            stage_props = infer_blocky_scholar_stage_props(
+                beat_text=action or title,
+                beat_idx=idx,
+                total_beats=total_base,
+                genre=genre_label,
+                title=title,
+                brick_plaque=brick_plaque,
+                music_drop=(sid == "SH09"),
+            )
+            stage_props["shotId"] = sid
+            remotion_comp = "BlockyScholarStage"
+        else:
+            stage_props = {
+                "shotId": sid,
+                "worldKind": world_kind,
+                "sceneVariant": s["scene_variant"],
+                "floatingMetric": f_metric,
+                "floatingLabel": f_label,
+                "verificationBadge": source_badge,
+            }
+            remotion_comp = "Edutainment3DNpcStage"
+
+        item: Dict[str, Any] = {
+            "id": sid,
+            "sec": s["sec"],
+            "dur": s["dur"],
+            "ia_dur": s["ia_dur"],
+            "render_mode": mode,
+            "type": s["type"],
+            "scene_variant": s["scene_variant"],
+            "world_kind": world_kind,
+            "action": action,
+            "prompt": prefix + visual_en,
+            "fallback_prompt": prefix + fallback_en,
+            "remotion_composition": remotion_comp,
+            "remotion_props": stage_props,
+        }
+        shots.append(item)
+    return shots
+
+
+SPOKEN_SPANISH_METRIC_PATTERNS: List[Tuple[str, str]] = [
+    (r"\bdoscient[ao]s\s+sesenta\s+y\s+cuatro\s+horas\b", "🕒 264 HORAS"),
+    (r"\bonce\s+d[ií]as\b", "📅 11 DÍAS SIN DORMIR"),
+    (r"\bcuarenta\s+y\s+ocho\s+horas\b", "🕒 48 HORAS"),
+    (r"\bsetenta\s+y\s+dos\s+horas\b", "🕒 72 HORAS"),
+    (r"\bcatorce\s+horas\b", "😴 14 HORAS DE SUEÑO"),
+    (r"\btreinta\s+mil\s+grados\b", "🌡️ 30,000 °C"),
+    (r"\btrescientos\s+millones\b", "⚡ 300 MILLONES V"),
+    (r"\btreinta\s+mil\s+amperios\b", "⚡ 30,000 AMPERIOS"),
+    (r"\bmil\s+quinientos\s+metros\b", "📏 1,500 METROS"),
+    (r"\bcinco\s+veces\s+m[aá]s\s+caliente\b", "☀️ 5X EL SOL"),
+    (r"\b(?:noventa\s+por\s+ciento|nueve\s+de\s+cada\s+diez)\b", "🛡️ 9 DE 10 VIVEN"),
+    (r"\bveinticuatro\s+veces\b", "💥 PRESIÓN X24"),
+    (r"\bciento\s+sesenta\s+kil[oó]metros\b", "💨 160 KM/H"),
+    (r"\btreinta\s+y\s+siete\s+grados\b", "🌡️ 37 °C NORMAL"),
+    (r"\btreinta\s+y\s+cinco\s+grados\b", "❄️ BAJO 35 °C"),
+    (r"\bveintiocho\s+grados\b", "🥶 BAJO 28 °C"),
+    (r"\bcuarenta\s+y\s+cinco\s+minutos\b", "⏱️ 45 MINUTOS"),
+]
+
+
+def extract_beat_locked_metric(beat_text: str) -> str:
+    """
+    Extrae ÚNICAMENTE la cifra mencionada literalmente dentro de `beat_text`
+    (ya sea escrita en palabras habladas o dígitos) para garantizar 0.000s de desfase voz-pantalla.
+    """
+    low = (beat_text or "").lower()
+    for pat, label in SPOKEN_SPANISH_METRIC_PATTERNS:
+        if re.search(pat, low):
+            return label
+    m_num = re.search(
+        r"\b(\d+(?:[.,]\d+)?\s*(?:°C|grados|horas|d[ií]as|minutos|segundos|milisegundos|metros|kil[oó]metros|bares|dB|%|veces|millones))\b",
+        beat_text or "",
+        flags=re.IGNORECASE,
+    )
+    if m_num:
+        return m_num.group(1).upper()[:24]
+    return ""
+
+
+def infer_blocky_scholar_stage_props(
+    beat_text: str,
+    beat_idx: int,
+    total_beats: int,
+    genre: str = "E1_CIENCIA_CUERPO",
+    title: str = "",
+    brick_plaque: str = "",
+    punch_in: bool = False,
+    music_drop: bool = False,
+) -> Dict[str, Any]:
+    """
+    Bloqueo Semántico 1:1 (`Beat-to-Action Lock`):
+    Traduce cada oración hablada (`beat_text`) en la acción exacta del muñeco Toy-Brick,
+    su emoción facial 2D/3D, la utilería en su mano en 'C', la maqueta abierta estilo @shirusekaii
+    y el dato flotante exacto pronunciado en esa frase.
+    """
+    low = f"{beat_text or ''}".lower()
+    title_low = f"{title or ''}".lower()
+    g_up = (genre or "").upper()
+
+    # 1. Traje temático según pilar o contexto (fusión Gelo + Sikelpa + Chetito)
+    if "E4" in g_up or any(k in title_low for k in ("espacio", "planeta", "luna", "agujero", "sol")):
+        costume = "astronaut"
+        default_world = "cosmic_arena"
+    elif any(k in title_low for k in ("dormir", "sueño", "duermes", "caes")):
+        costume = "sleep_subject"
+        default_world = "night_dream"
+    elif "E3" in g_up or any(k in low for k in ("laboratorio", "científico", "médico", "experimento")):
+        costume = "scientist"
+        default_world = "pastel_lab"
+    elif "E2" in g_up or any(k in low for k in ("caso", "secreto", "encontr", "ocult", "pista", "misterio")):
+        costume = "investigator"
+        default_world = "brick_alley"
+    else:
+        costume = "investigator"
+        default_world = "sunny_town"
+
+    world_kind = default_world
+    emotion = "curious"
+    action = "hero_present"
+    camera_move = "hero_push"
+    prop_kind = "none"
+    cutaway_kind = "none"
+    floor_clutter = "none"
+    sky_callout = ""
+    blush = False
+    sweat_drop = False
+    lightning_flash = False
+    crowd_count = 1
+
+    # 2. Detección semántica estricta frase por frase
+    is_cutaway_phrase = any(
+        k in low
+        for k in (
+            "por dentro", "interior", "cerebro", "neurona", "focos", "luces", "cuartos",
+            "apaga", "glinfático", "corazón", "escudo", "barrera", "mucosa", "ácido",
+            "capas", "hamburguesa", "presión", "aire", "pulmones", "tímpano", "vasos sanguíneos",
+        )
+    )
+
+    if is_cutaway_phrase and beat_idx not in (0, total_beats - 1):
+        world_kind = "cutaway_toybox"
+        camera_move = "cutaway_focus"
+        action = "point_cutaway"
+        if any(k in low for k in ("cerebro", "neurona", "focos", "luces", "cuartos", "apaga", "dormir", "sueño", "memoria")):
+            cutaway_kind = "brain_bulbs"
+            sky_callout = "LUCES POR TURNOS"
+            emotion = "awe_sparkle" if not music_drop else "panic_shock"
+        elif any(k in low for k in ("capas", "hamburguesa", "pared", "renueva", "bicarbonato")):
+            cutaway_kind = "burger_layers"
+            sky_callout = "CAPAS DE ESCUDO"
+            emotion = "curious"
+        elif any(k in low for k in ("presión", "aire", "estornud", "pulmon", "tímpano", "aplasta", "vacío")):
+            cutaway_kind = "pressure_piston"
+            sky_callout = "PRESIÓN INTERNA"
+            emotion = "panic_shock"
+            sweat_drop = True
+        else:
+            cutaway_kind = "heart_shield"
+            sky_callout = "ESCUDO INTERNO"
+            emotion = "panic_shock" if any(k in low for k in ("detener", "falla", "peligro")) else "awe_sparkle"
+    else:
+        # Acción exterior vivida estilo @Sikelpa / @Chetitowcc
+        if any(k in low for k in ("rayo", "voltios", "amperios", "corriente", "descarga", "tormenta")):
+            prop_kind = "lightning_orb"
+            floor_clutter = "sparks"
+            lightning_flash = True
+            emotion = "panic_shock"
+            action = "panic_hands_head"
+            sweat_drop = True
+            blush = True
+        elif any(k in low for k in ("dormir", "despierto", "sueño", "ojos", "alucinac", "cansad", "horas", "días")):
+            prop_kind = "alarm_clock"
+            floor_clutter = "cookies" if beat_idx < 4 else "none"
+            emotion = "dizzy_tired" if beat_idx > 0 else "panic_shock"
+            action = "sleepwalk_awake" if ("camina" in low or "abiertos" in low or beat_idx % 2 == 1) else "hold_prop_closeup"
+            blush = True
+            sweat_drop = beat_idx == 0
+        elif any(k in low for k in ("frío", "congel", "hielo", "hipotermia", "calor")):
+            prop_kind = "thermometer"
+            floor_clutter = "snow"
+            emotion = "pain_ouch"
+            action = "shiver_react"
+            blush = True
+        elif any(k in low for k in ("corazón", "latido", "pecho", "sangre")):
+            prop_kind = "heart_model"
+            emotion = "panic_shock"
+            action = "hold_prop_closeup"
+        elif any(k in low for k in ("científico", "médico", "estudio", "investig", "midieron", "descubr")):
+            world_kind = "pastel_lab"
+            prop_kind = "magnifying_glass"
+            emotion = "curious"
+            action = "hold_prop_closeup"
+        elif any(k in low for k in ("prohibido", "peligro", "regla", "cuidado", "error")):
+            floor_clutter = "warning_sign"
+            emotion = "panic_shock"
+            action = "panic_hands_head"
+            sweat_drop = True
+        else:
+            action = "walk_story" if beat_idx % 2 == 1 else "hero_present"
+            emotion = "curious"
+
+        # Multitud comparativa si la frase menciona proporción de sobrevivientes / personas
+        if any(k in low for k in ("nueve de cada diez", "noventa por ciento", "mayor parte", "mayoría")):
+            crowd_count = 10
+            camera_move = "wide_town"
+            emotion = "happy"
+            action = "hero_present"
+
+        # Variedad cinematográfica de cámaras entre beats consecutivos (incluye planos @Gelo2MC)
+        if crowd_count == 1:
+            cam_cycle = [
+                "prop_pov",
+                "over_shoulder",
+                "close_emotion",
+                "corridor_sneak",
+                "dramatic_low",
+                "orbit_reveal",
+                "wide_town",
+                "hero_push",
+            ]
+            camera_move = cam_cycle[beat_idx % len(cam_cycle)]
+            if camera_move == "corridor_sneak" and world_kind == "sunny_town":
+                world_kind = "brick_alley"
+            elif camera_move == "over_shoulder" and floor_clutter == "none":
+                floor_clutter = "parcel_box"
+
+    # Gancho inicial (B01) y Cierre en Loop (último beat)
+    if beat_idx == 0:
+        camera_move = "prop_pov" if prop_kind != "none" else "close_emotion"
+        if cutaway_kind == "none":
+            action = "hold_prop_closeup" if prop_kind != "none" else "panic_hands_head"
+            emotion = "panic_shock"
+            sweat_drop = True
+            blush = True
+    elif music_drop:
+        camera_move = "dramatic_low" if cutaway_kind == "none" else "cutaway_focus"
+        emotion = "panic_shock"
+        sweat_drop = True
+    elif beat_idx == total_beats - 1:
+        world_kind = default_world
+        cutaway_kind = "none"
+        camera_move = "pullback_loop"
+        action = "celebrate_loop"
+        emotion = "confident"
+        sweat_drop = False
+
+    # Ladrillo académico visible en la apertura, en beats de laboratorio/estudio y en el cierre
+    show_plaque = (
+        beat_idx in (0, 1, total_beats - 1)
+        or world_kind == "pastel_lab"
+        or any(k in low for k in ("estudio", "universidad", "stanford", "harvard", "médico", "científico"))
+    )
+    overhead_metric = extract_beat_locked_metric(beat_text)
+
+    return {
+        "worldKind": world_kind,
+        "emotion": emotion,
+        "action": action,
+        "cameraMove": camera_move,
+        "propKind": prop_kind,
+        "cutawayKind": cutaway_kind,
+        "floorClutter": floor_clutter,
+        "costume": costume,
+        "brickPlaque": brick_plaque[:24] if (show_plaque and brick_plaque) else "",
+        "overheadBadge": overhead_metric,
+        "skyCallout": sky_callout if cutaway_kind != "none" else "",
+        "speaking": True,
+        "blush": blush,
+        "sweatDrop": sweat_drop,
+        "lightningFlash": lightning_flash,
+        "crowdCount": crowd_count,
+        "punchIn": punch_in,
+        "seed": 11 + beat_idx * 7,
+    }
+
+
+def build_dynamic_3d_npc_visuals(
+    news: Dict[str, Any],
+    script: str,
+    genre_label: str,
+    story_metrics: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Usa Gemini para diseñar los 9 prompts cinematográficos 3D con NPC animado (estilo Zack D. Films / Pixar-Unreal)
+    y las micro-etiquetas flotantes verificadas de las 4 escenas 3D de corte interno en Remotion.
+    """
+    if not os.getenv("GEMINI_API_KEY", "").strip():
+        return None
+
+    title = news.get("title", "")
+    source = news.get("source_name") or "Ciencia Verificada"
+    article_excerpt = str(news.get("article_text") or news.get("summary_full") or news.get("summary") or "")[:1800]
+    npc_suit = str(news.get("npc_suit") or "sleek cobalt-and-white scientific test suit")
+    extracted_nums = ", ".join(str(x) for x in (news.get("extracted_numbers") or [])[:6]) or "Sin cifras numéricas"
+
+    prompt = f"""Eres el director de animación 3D de un canal educativo viral estilo Zack D. Films / Pixar-Unreal limpio.
+Diseña los planos 3D para este episodio verificado donde UN MISMO PERSONAJE NPC 3D ESTILIZADO vive físicamente la explicación en escenarios fantásticos y cortes transversales internos.
+
+PREGUNTA / TEMA: {title}
+FUENTE CIENTÍFICA / HISTÓRICA: {source}
+PILAR: {genre_label}
+TRAJE DEL NPC 3D EN ESTE EPISODIO: {npc_suit}
+DATOS Y CIFRAS REALES VERIFICADOS: {extracted_nums}
+EXPEDIENTE VERIFICADO: {article_excerpt}
+GUIÓN DE LOCUCIÓN:
+{script}
+
+REGLAS OBLIGATORIAS DE DIRECCIÓN 3D LIMPIA:
+1. En TODOS los 9 planos de Google Flow (`SH01, SH02, SH04, SH05, SH06, SH07, SH08, SH09, SH12`), describe en INGLÉS la acción visual exacta del personaje NPC 3D (`expressive stylized 3D NPC character wearing {npc_suit}`) y del escenario 3D fantástico o corte transversal (`3D cutaway cross-section`), sin sangre explícita gore (usa luz interna médica/física limpia estilo Zack D. Films) para no activar filtros de bloqueo, CERO texto en pantalla, CERO cajas HUD.
+2. `SH01` debe ser un GANCHO VISUAL INMEDIATO a los 0.0 segundos mostrando al NPC 3D en el momento más impactante de la pregunta.
+3. Para las 4 escenas 3D nativas de Remotion (`SH03, SH10, SH11, SH13`), NO pongas párrafos largos: solo `floatingMetric` (una cifra real corta del expediente como "30,000 °C", "1,086 BARES", "264 HORAS", o cadena vacía "" si no aplica) y `floatingLabel` (máximo 3 palabras en español como "TEMPERATURA DEL RAYO"). PROHIBIDO inventar cifras que no estén en el expediente.
+
+Devuelve ÚNICAMENTE un JSON válido con esta estructura:
+{{
+  "flow_shots": {{
+    "SH01": {{"action": "acción breve en español", "visual_en": "detailed 3D NPC scene in English", "fallback_en": "safe clean 3D scene in English"}},
+    "SH02": {{"action": "...", "visual_en": "...", "fallback_en": "..."}},
+    "SH04": {{"action": "...", "visual_en": "...", "fallback_en": "..."}},
+    "SH05": {{"action": "...", "visual_en": "...", "fallback_en": "..."}},
+    "SH06": {{"action": "...", "visual_en": "...", "fallback_en": "..."}},
+    "SH07": {{"action": "...", "visual_en": "...", "fallback_en": "..."}},
+    "SH08": {{"action": "...", "visual_en": "...", "fallback_en": "..."}},
+    "SH09": {{"action": "...", "visual_en": "...", "fallback_en": "..."}},
+    "SH12": {{"action": "...", "visual_en": "...", "fallback_en": "..."}}
+  }},
+  "clean_3d_stages": {{
+    "SH03": {{"floatingMetric": "CIFRA REAL O VACÍO", "floatingLabel": "MÁX 3 PALABRAS"}},
+    "SH10": {{"floatingMetric": "CIFRA REAL O VACÍO", "floatingLabel": "MÁX 3 PALABRAS"}},
+    "SH11": {{"floatingMetric": "CIFRA REAL O VACÍO", "floatingLabel": "MÁX 3 PALABRAS"}},
+    "SH13": {{"floatingMetric": "", "floatingLabel": "DATO VERIFICADO"}}
+  }}
+}}"""
+
+    parsed = _call_gemini_json(prompt, timeout_sec=24)
+    if parsed and isinstance(parsed.get("flow_shots"), dict):
+        print("[DIRECTOR-3D] ✅ Escenarios fantásticos 3D y acciones del NPC generados para el episodio.", flush=True)
+        return parsed
+    return None
+
+
 def _call_gemini_json(prompt_text: str, timeout_sec: int = 22) -> Optional[Dict[str, Any]]:
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key:
@@ -1142,6 +1701,7 @@ def build_narrative_beat_sheet(
         beats: List[Dict[str, Any]] = []
         a2_cursor = 0
         a3_cursor = 0
+        is_edu_3d = is_edutainment_3d_mode(news, genre_label)
         for i, rb in enumerate(raw_beats):
             variant = "primary"
             start_trim = 0.0
@@ -1149,11 +1709,20 @@ def build_narrative_beat_sheet(
             sfx_cue = "none"
 
             if i == 0:
-                act, role, shot_id, sfx_cue = 1, "HOOK_PARADOJA", _pick_shot("SH02"), "boom"
+                if is_edu_3d:
+                    act, role, shot_id, sfx_cue = 1, "HOOK_PARADOJA", _pick_shot("SH01", "SH02"), "boom"
+                else:
+                    act, role, shot_id, sfx_cue = 1, "HOOK_PARADOJA", _pick_shot("SH02"), "boom"
             elif i == 1:
-                act, role, shot_id, sfx_cue = 1, "CONTEXTO_MAPA", _pick_shot("SH01", "SH02"), "paper"
+                if is_edu_3d:
+                    act, role, shot_id, sfx_cue = 1, "ESCENARIO_3D", _pick_shot("SH02", "SH01"), "none"
+                else:
+                    act, role, shot_id, sfx_cue = 1, "CONTEXTO_MAPA", _pick_shot("SH01", "SH02"), "paper"
             elif i == 2:
-                act, role, shot_id, sfx_cue = 1, "RECEIPT", _pick_shot("SH03", "SH02"), "highlighter"
+                if is_edu_3d:
+                    act, role, shot_id, sfx_cue = 1, "CORTE_INTERNO_3D", _pick_shot("SH03", "SH02"), "click"
+                else:
+                    act, role, shot_id, sfx_cue = 1, "RECEIPT", _pick_shot("SH03", "SH02"), "highlighter"
             elif i < drop_idx:
                 act = 2
                 if i == diag_idx:
@@ -1175,7 +1744,7 @@ def build_narrative_beat_sheet(
             elif i < act4_start:
                 act = 3
                 if i == evid_idx:
-                    role, shot_id, sfx_cue = "EVIDENCIA", _pick_shot("SH11", "SH08"), "paper"
+                    role, shot_id, sfx_cue = "EVIDENCIA", _pick_shot("SH11", "SH08"), ("click" if is_edu_3d else "paper")
                 else:
                     role, pref_sh, variant = act3_cycle[a3_cursor % len(act3_cycle)]
                     shot_id = _pick_shot(pref_sh)
@@ -1184,7 +1753,7 @@ def build_narrative_beat_sheet(
             elif i == n - 2:
                 act, role, shot_id = 4, "RESOLUCION", _pick_shot("SH12", "SH09")
             else:
-                act, role, shot_id, sfx_cue = 4, "CIERRE", _pick_shot("SH13", "SH12"), "paper"
+                act, role, shot_id, sfx_cue = 4, "CIERRE", _pick_shot("SH13", "SH12"), ("none" if is_edu_3d else "paper")
 
             prev_act = beats[-1]["act"] if beats else act
             transition_in = "dissolve" if (beats and act != prev_act) else "cut"
@@ -1206,7 +1775,12 @@ def build_narrative_beat_sheet(
         return beats
 
     # Caso compacto (< 12 beats, ej. scripts breves en tests)
-    default_order = ["SH02", "SH01", "SH03", "SH04", "SH06", "SH10", "SH07", "SH09", "SH11", "SH12", "SH13"]
+    is_edu_3d = is_edutainment_3d_mode(news, genre_label)
+    default_order = (
+        ["SH01", "SH02", "SH03", "SH04", "SH06", "SH10", "SH07", "SH09", "SH11", "SH12", "SH13"]
+        if is_edu_3d
+        else ["SH02", "SH01", "SH03", "SH04", "SH06", "SH10", "SH07", "SH09", "SH11", "SH12", "SH13"]
+    )
     drop_idx = max(1, min(n - 2, int(round(n * 0.65)))) if n >= 3 else -1
     beats = []
     for i, rb in enumerate(raw_beats):
@@ -1215,6 +1789,12 @@ def build_narrative_beat_sheet(
         shot_id = _pick_shot(default_order[min(i, len(default_order) - 1)])
         is_drop = (i == drop_idx)
         role = "HOOK_PARADOJA" if i == 0 else ("CIERRE" if i == n - 1 else ("MUSIC_DROP_REVEAL" if is_drop else "DESARROLLO"))
+        if i == 0 or is_drop:
+            sfx_val = "boom"
+        elif is_edu_3d:
+            sfx_val = "click" if shot_id in ("SH03", "SH10") else "none"
+        else:
+            sfx_val = "paper" if shot_id in ("SH01", "SH11", "SH13") else "none"
         beats.append({
             "beat_id": f"B{i + 1:02d}",
             "role": role,
@@ -1227,7 +1807,7 @@ def build_narrative_beat_sheet(
             "start_trim": 0.0,
             "transition_in": "dissolve" if (beats and act != prev_act) else "cut",
             "music_drop": is_drop,
-            "sfx_cue": "boom" if (i == 0 or is_drop) else ("paper" if shot_id in ("SH01", "SH11", "SH13") else "none"),
+            "sfx_cue": sfx_val,
         })
     return beats
 

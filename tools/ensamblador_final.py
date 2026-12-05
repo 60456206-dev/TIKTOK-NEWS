@@ -46,13 +46,17 @@ except ImportError:
 
 try:
     from remotion_renderer import (
+        THEME_VISUALS,
+        _resolve_genre_theme,
         render_remotion_scene,
         render_remotion_batch,
+        render_remotion_master_episode,
         build_category_props,
         render_category_motion_graphic,
         get_composition_for_genre,
         get_composition_for_shot,
         is_remotion_available,
+        to_remotion_local_media,
     )
     HAS_REMOTION = is_remotion_available()
 except Exception:
@@ -115,20 +119,13 @@ def format_ass_time(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def colorize_words_ass(words: List[str]) -> str:
-    """
-    Aplica etiquetas de color ASS al estilo CapCut Pro:
-    - Amarillo Neón (&H0000EAFF& = #FFE500) en palabras clave de impacto o números.
-    - Cian Eléctrico (&H00FFFF00&) en entidades oficiales / tecnología.
-    - Si ninguna palabra coincide, resalta automáticamente la palabra más larga (>4 letras).
-    """
+def classify_word_tones(words: List[str]) -> List[str]:
+    """Devuelve el tono cromático ('white' | 'yellow' | 'cyan') por palabra para ASS y Remotion."""
     cleaned_words = [re.sub(r"[^\wáéíóúñü]", "", w.lower()) for w in words]
     has_highlight = any(
         (c in HIGHLIGHT_YELLOW or c in HIGHLIGHT_CYAN or c.isdigit())
         for c in cleaned_words
     )
-
-    # Si no hay palabra en el diccionario, resaltar la más larga para mantener el ritmo CapCut
     fallback_highlight_idx = -1
     if not has_highlight and words:
         lengths = [len(c) for c in cleaned_words]
@@ -136,14 +133,30 @@ def colorize_words_ass(words: List[str]) -> str:
         if max_len >= 5:
             fallback_highlight_idx = lengths.index(max_len)
 
-    out = []
-    for idx, w in enumerate(words):
-        clean = cleaned_words[idx]
+    tones: List[str] = []
+    for idx, clean in enumerate(cleaned_words):
         if clean in HIGHLIGHT_YELLOW or clean.isdigit() or idx == fallback_highlight_idx:
-            # Amarillo Neón estilo Hormozi / CapCut
-            out.append(r"{\c&H0000EAFF&}" + w.upper() + r"{\c&H00FFFFFF&}")
+            tones.append("yellow")
         elif clean in HIGHLIGHT_CYAN:
-            # Cian Eléctrico
+            tones.append("cyan")
+        else:
+            tones.append("white")
+    return tones
+
+
+def colorize_words_ass(words: List[str]) -> str:
+    """
+    Aplica etiquetas de color ASS al estilo CapCut Pro:
+    - Amarillo Neón (&H0000EAFF& = #FFE500) en palabras clave de impacto o números.
+    - Cian Eléctrico (&H00FFFF00&) en entidades oficiales / tecnología.
+    - Si ninguna palabra coincide, resalta automáticamente la palabra más larga (>4 letras).
+    """
+    tones = classify_word_tones(words)
+    out = []
+    for w, tone in zip(words, tones):
+        if tone == "yellow":
+            out.append(r"{\c&H0000EAFF&}" + w.upper() + r"{\c&H00FFFFFF&}")
+        elif tone == "cyan":
             out.append(r"{\c&H00FFFF00&}" + w.upper() + r"{\c&H00FFFFFF&}")
         else:
             out.append(w.upper())
@@ -191,14 +204,25 @@ def extract_acoustic_speech_blocks(
         return [(0.10, max(0.10, total_duration - 0.20))]
 
 
-def _split_words_into_chunks(words: List[str]) -> List[List[str]]:
+def _split_words_into_chunks(words: List[str], max_words: int = 3) -> List[List[str]]:
     chunks: List[List[str]] = []
     current: List[str] = []
     for w in words:
         current.append(w)
-        if len(current) >= 3 or (len(current) >= 1 and w.endswith((".", "?", "!", ":"))):
-            chunks.append(current)
-            current = []
+        clean_len = len(re.sub(r"[^\wáéíóúñüÁÉÍÓÚÑÜ]", "", w))
+        if max_words <= 2:
+            # Estilo @Sikelpa / @martin_detective: 1 palabra potente si es sustanciosa (>=6 letras) o máximo 2 cortas
+            if (
+                len(current) >= 2
+                or clean_len >= 6
+                or w.endswith((".", "?", "!", ":", ",", ";"))
+            ):
+                chunks.append(current)
+                current = []
+        else:
+            if len(current) >= max_words or (len(current) >= 1 and w.endswith((".", "?", "!", ":"))):
+                chunks.append(current)
+                current = []
     if current:
         chunks.append(current)
     return chunks
@@ -416,6 +440,136 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     else:
         ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
         log(f"✅ Subtítulos vectoriales Kinetic generados y sincronizados: {len(events)} ráfagas en {ass_path.name}")
+
+
+def build_kinetic_caption_bursts(
+    script: str,
+    total_duration: float,
+    voice_audio: Optional[Path] = None,
+    sentence_boundaries_file: Optional[Path] = None,
+    word_boundaries_file: Optional[Path] = None,
+    max_words_per_burst: int = 3,
+) -> List[Dict[str, Any]]:
+    """
+    Construye las ráfagas estructuradas de subtítulos cinéticos (con marcas individuales
+    palabra a palabra y tonos cromáticos) para `EditorialKineticCaptions.tsx` en Remotion.
+    """
+    words = (script or "").split()
+    chunks = _split_words_into_chunks(words, max_words=max_words_per_burst)
+    if not chunks:
+        return []
+
+    if word_boundaries_file is None and voice_audio is not None:
+        cand_wb = voice_audio.parent / "WORD_BOUNDARIES.json"
+        if cand_wb.exists():
+            word_boundaries_file = cand_wb
+
+    bursts: List[Dict[str, Any]] = []
+
+    # 1. Exactitud palabra a palabra desde WORD_BOUNDARIES.json
+    if word_boundaries_file and word_boundaries_file.exists() and word_boundaries_file.stat().st_size > 10:
+        try:
+            w_data = json.loads(word_boundaries_file.read_text(encoding="utf-8"))
+            valid_words = [
+                w for w in w_data
+                if isinstance(w, dict) and str(w.get("text", "")).strip() and float(w.get("end", 0)) >= float(w.get("start", 0))
+            ]
+            if len(valid_words) >= max(2, int(len(words) * 0.65)):
+                w_chunks = _split_words_into_chunks(
+                    [str(w["text"]).strip() for w in valid_words],
+                    max_words=max_words_per_burst,
+                )
+                cursor = 0
+                for wc in w_chunks:
+                    span = valid_words[cursor:cursor + len(wc)]
+                    cursor += len(wc)
+                    c_start = round(max(0.0, float(span[0]["start"])), 3)
+                    c_end = round(min(total_duration, max(c_start + 0.28, float(span[-1]["end"]))), 3)
+                    tones = classify_word_tones(wc)
+                    word_tokens = [
+                        {
+                            "text": str(w_item["text"]).strip().upper(),
+                            "startSec": round(max(0.0, float(w_item["start"])), 3),
+                            "endSec": round(max(float(w_item["start"]) + 0.06, float(w_item["end"])), 3),
+                            "tone": tone,
+                        }
+                        for w_item, tone in zip(span, tones)
+                    ]
+                    bursts.append({"startSec": c_start, "endSec": c_end, "words": word_tokens})
+                if bursts:
+                    # Evitar solape entre ráfagas consecutivas
+                    for i in range(len(bursts) - 1):
+                        if bursts[i]["endSec"] > bursts[i + 1]["startSec"]:
+                            bursts[i]["endSec"] = bursts[i + 1]["startSec"]
+                    return bursts
+        except Exception:
+            bursts = []
+
+    # 2. Fallback desde SENTENCE_BOUNDARIES.json o bloques acústicos
+    timed_chunks: List[Tuple[float, float, List[str]]] = []
+    if sentence_boundaries_file and sentence_boundaries_file.exists() and sentence_boundaries_file.stat().st_size > 10:
+        try:
+            s_data = json.loads(sentence_boundaries_file.read_text(encoding="utf-8"))
+            sent_entries = [
+                s for s in s_data
+                if isinstance(s, dict) and s.get("text", "").strip() and float(s.get("end", 0)) > float(s.get("start", 0))
+            ]
+            total_sent_words = sum(len(s["text"].split()) for s in sent_entries)
+            if sent_entries and total_sent_words >= max(2, int(len(words) * 0.6)):
+                for s in sent_entries:
+                    s_start = max(0.0, float(s["start"]))
+                    s_end = min(total_duration, max(s_start + 0.15, float(s["end"])))
+                    s_chunks = _split_words_into_chunks(s["text"].split())
+                    if not s_chunks:
+                        continue
+                    s_weights = [_chunk_speech_weight(c) for c in s_chunks]
+                    s_total_w = max(1.0, sum(s_weights))
+                    cur_t = s_start
+                    win = s_end - s_start
+                    for c, w in zip(s_chunks, s_weights):
+                        c_dur = (w / s_total_w) * win
+                        c_end = min(s_end, cur_t + max(0.28, c_dur))
+                        timed_chunks.append((cur_t, c_end, c))
+                        cur_t = c_end
+        except Exception:
+            timed_chunks = []
+
+    if not timed_chunks:
+        blocks = (
+            extract_acoustic_speech_blocks(voice_audio, total_duration)
+            if (voice_audio and voice_audio.exists())
+            else [(0.10, max(1.0, total_duration - 0.20))]
+        )
+        usable_start = blocks[0][0] if blocks else 0.10
+        usable_end = blocks[-1][1] if blocks else max(1.0, total_duration - 0.20)
+        weights = [_chunk_speech_weight(c) for c in chunks]
+        tot_w = max(1.0, sum(weights))
+        cur_t = usable_start
+        span_dur = max(0.5, usable_end - usable_start)
+        for c, w in zip(chunks, weights):
+            c_dur = max(0.30, (w / tot_w) * span_dur)
+            c_end = min(total_duration, cur_t + c_dur)
+            timed_chunks.append((cur_t, c_end, c))
+            cur_t = c_end
+
+    for r_start, r_end, c_words in timed_chunks:
+        tones = classify_word_tones(c_words)
+        w_dur = max(0.06, (r_end - r_start) / max(1, len(c_words)))
+        word_tokens = [
+            {
+                "text": cw.upper(),
+                "startSec": round(r_start + idx * w_dur, 3),
+                "endSec": round(r_start + (idx + 1) * w_dur, 3),
+                "tone": tone,
+            }
+            for idx, (cw, tone) in enumerate(zip(c_words, tones))
+        ]
+        bursts.append({
+            "startSec": round(r_start, 3),
+            "endSec": round(max(r_start + 0.25, r_end), 3),
+            "words": word_tokens,
+        })
+    return bursts
 
 
 _mont_bold = Path("/usr/share/fonts/truetype/montserrat/Montserrat-Bold.ttf")
@@ -953,13 +1107,14 @@ def _build_remotion_job_for_shot(
     else:
         has_geo_flag = True
 
-    comp_name = get_composition_for_shot(
+    comp_name = shot_info.get("remotion_composition") or get_composition_for_shot(
         genre,
         shot_id=shot_id,
         shot_type=shot_type,
         has_geo=has_geo_flag,
         has_receipt=bool(extra_props.get("has_receipt")),
     )
+    extra_props.setdefault("shotId", shot_id)
     narrative_sub = (
         shot_info.get("narrative_excerpt")
         or shot_info.get("subtitle")
@@ -1350,7 +1505,7 @@ def _render_two_pass_loudnorm(
     """
     pass1_fc = ";".join([
         *fc_parts,
-        f"{raw_label}loudnorm=I=-14.0:TP=-1.0:LRA=7:print_format=json[aout]",
+        f"{raw_label}loudnorm=I=-14.0:TP=-1.1:LRA=7:print_format=json[aout]",
     ])
     cmd_p1 = [
         "ffmpeg", "-y",
@@ -1373,13 +1528,13 @@ def _render_two_pass_loudnorm(
 
     if measured:
         ln_filter = (
-            f"{raw_label}loudnorm=I=-14.0:TP=-1.0:LRA=7:"
+            f"{raw_label}loudnorm=I=-14.0:TP=-1.1:LRA=7:"
             f"measured_I={measured['input_i']}:measured_TP={measured['input_tp']}:"
             f"measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}:"
             f"offset={measured['target_offset']}:linear=true:print_format=summary[aout]"
         )
     else:
-        ln_filter = f"{raw_label}loudnorm=I=-14.0:TP=-1.0:LRA=7[aout]"
+        ln_filter = f"{raw_label}loudnorm=I=-14.0:TP=-1.1:LRA=7[aout]"
 
     pass2_fc = ";".join([*fc_parts, ln_filter])
     cmd_p2 = [
@@ -1433,8 +1588,14 @@ def synthesize_broadcast_audio_master(
     4. Masterización EBU R128 de 2 pasadas a -14.0 LUFS en estéreo espacial 48kHz.
     """
     assets_dir = ROOT_DIR / "audio_assets"
+    full_ost: Optional[Path] = None
     try:
-        from audio_generator import ensure_editorial_sfx_palette, get_genre_soundtrack
+        from audio_generator import (
+            ensure_editorial_sfx_palette,
+            get_genre_full_soundtrack,
+            get_genre_soundtrack,
+        )
+        full_ost = get_genre_full_soundtrack(genre, assets_dir)
         bass_file, inst_file = get_genre_soundtrack(genre, assets_dir)
         sfx_palette = ensure_editorial_sfx_palette(assets_dir)
     except Exception:
@@ -1452,31 +1613,63 @@ def synthesize_broadcast_audio_master(
     whoosh_sfx = assets_dir / "SFX_WHOOSH_CINEMATIC.wav"
     drop_expr = _build_music_drop_expression(music_drop_window, total_dur)
 
-    # Si los stems de Epidemic Sound están presentes, usarlos con ducking suave y music drop narrativo
-    if bass_file.exists() and inst_file.exists():
-        inputs = [
-            "-i", str(voice_mp3),
-            "-stream_loop", "-1", "-i", str(bass_file),
-            "-stream_loop", "-1", "-i", str(inst_file),
-        ]
-        fc_parts = [
-            f"[0:a]aformat=channel_layouts=stereo,highpass=f=90,equalizer=f=3000:width_type=q:w=1.2:g=2.5,"
-            f"acompressor=threshold=-16dB:ratio=3:attack=10:release=100:makeup=2,"
-            f"asplit=2[voice_main][voice_sidechain]",
-            f"[1:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,volume=0.72,"
-            f"afade=t=in:st=0:d=0.5,afade=t=out:st={max(0.0, total_dur-2.0):.2f}:d=2.0[bass]",
-            f"[2:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,volume=0.62,"
-            f"afade=t=in:st=0:d=0.5,afade=t=out:st={max(0.0, total_dur-2.0):.2f}:d=2.0[inst]",
-            f"[bass][inst]amix=inputs=2:duration=first:normalize=0[bg_music]",
-        ]
+    use_full_ost = bool(full_ost and full_ost.exists() and full_ost.stat().st_size > 20_000)
+    use_legacy_stems = (not use_full_ost) and bass_file.exists() and inst_file.exists()
+
+    # Usar soundtrack cinematográfico FULL arreglado a ~65s o fallback a stems BASS+INSTRUMENTS
+    if use_full_ost or use_legacy_stems:
+        voice_chain = (
+            f"[0:a]aformat=channel_layouts=stereo,highpass=f=75,"
+            f"equalizer=f=150:width_type=q:w=1.0:g=1.4,"
+            f"equalizer=f=380:width_type=q:w=1.4:g=-1.2,"
+            f"equalizer=f=3200:width_type=q:w=1.1:g=1.8,"
+            f"equalizer=f=6800:width_type=q:w=1.8:g=-1.5,"
+            f"highshelf=f=10500:g=1.0,"
+            f"acompressor=threshold=-18dB:ratio=2.4:attack=12:release=140:makeup=2,"
+            f"asplit=2[voice_main][voice_sidechain]"
+        )
+        if use_full_ost and full_ost is not None:
+            inputs = [
+                "-i", str(voice_mp3),
+                "-stream_loop", "-1", "-i", str(full_ost),
+            ]
+            fc_parts = [
+                voice_chain,
+                f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"acompressor=threshold=-20dB:ratio=2.0:attack=25:release=250:makeup=1.5,"
+                f"equalizer=f=90:width_type=q:w=1.1:g=1.2,"
+                f"equalizer=f=900:width_type=q:w=1.2:g=-1.8,"
+                f"equalizer=f=2200:width_type=q:w=1.0:g=-3.5,"
+                f"volume=0.54,afade=t=in:st=0:d=0.35,afade=t=out:st={max(0.0, total_dur-1.8):.2f}:d=1.8[bg_music]",
+            ]
+            sc_params = "sidechaincompress=threshold=0.075:ratio=2.8:attack=18:release=240"
+            cur_idx = 2
+            music_label = full_ost.name
+        else:
+            inputs = [
+                "-i", str(voice_mp3),
+                "-stream_loop", "-1", "-i", str(bass_file),
+                "-stream_loop", "-1", "-i", str(inst_file),
+            ]
+            fc_parts = [
+                voice_chain,
+                f"[1:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,volume=0.72,"
+                f"afade=t=in:st=0:d=0.5,afade=t=out:st={max(0.0, total_dur-2.0):.2f}:d=2.0[bass]",
+                f"[2:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,volume=0.62,"
+                f"afade=t=in:st=0:d=0.5,afade=t=out:st={max(0.0, total_dur-2.0):.2f}:d=2.0[inst]",
+                f"[bass][inst]amix=inputs=2:duration=first:normalize=0[bg_music]",
+            ]
+            sc_params = "sidechaincompress=threshold=0.18:ratio=2.5:attack=15:release=240"
+            cur_idx = 3
+            music_label = f"{bass_file.name} + {inst_file.name}"
+
         if drop_expr:
             fc_parts.append(f"[bg_music]volume='{drop_expr}':eval=frame[bg_dropped]")
-            fc_parts.append(f"[bg_dropped][voice_sidechain]sidechaincompress=threshold=0.18:ratio=2.5:attack=15:release=240[bg_ducked]")
+            fc_parts.append(f"[bg_dropped][voice_sidechain]{sc_params}[bg_ducked]")
         else:
-            fc_parts.append(f"[bg_music][voice_sidechain]sidechaincompress=threshold=0.18:ratio=2.5:attack=15:release=240[bg_ducked]")
+            fc_parts.append(f"[bg_music][voice_sidechain]{sc_params}[bg_ducked]")
 
         sfx_labels = []
-        cur_idx = 3
 
         if sfx_events is not None:
             cue_gains = {"boom": 0.42, "riser": 0.28, "paper": 0.25, "highlighter": 0.27, "click": 0.22}
@@ -1546,7 +1739,7 @@ def synthesize_broadcast_audio_master(
         else:
             fc_parts.append(f"[voice_main][bg_ducked]amix=inputs=2:duration=first:normalize=0[mixed]")
 
-        log(f"Mezclando diseño sonoro editorial + Epidemic Sound ({bass_file.name} + {inst_file.name}) con loudnorm 2 pasadas (-14.0 LUFS)...")
+        log(f"Mezclando diseño sonoro editorial + Epidemic Sound ({music_label}) con loudnorm 2 pasadas (-14.0 LUFS)...")
         _render_two_pass_loudnorm(inputs, fc_parts, "[mixed]", total_dur, master_m4a)
         return
 
@@ -1573,8 +1766,13 @@ def synthesize_broadcast_audio_master(
     bg_chain += "[bg]"
 
     fc_fallback = [
-        f"[0:a]aformat=channel_layouts=stereo,highpass=f=90,equalizer=f=3000:width_type=q:w=1.2:g=2.5,"
-        f"acompressor=threshold=-18dB:ratio=3:attack=10:release=120:makeup=2[voice]",
+        f"[0:a]aformat=channel_layouts=stereo,highpass=f=75,"
+        f"equalizer=f=150:width_type=q:w=1.0:g=1.4,"
+        f"equalizer=f=380:width_type=q:w=1.4:g=-1.2,"
+        f"equalizer=f=3200:width_type=q:w=1.1:g=1.8,"
+        f"equalizer=f=6800:width_type=q:w=1.8:g=-1.5,"
+        f"highshelf=f=10500:g=1.0,"
+        f"acompressor=threshold=-18dB:ratio=2.4:attack=12:release=140:makeup=2[voice]",
         bg_chain,
         f"[voice][bg]amix=inputs=2:duration=first:dropout_transition=2:weights='1.0 0.45'[mixed]",
     ]
@@ -1672,10 +1870,275 @@ def _load_json_list_safe(path: Path) -> List[Dict[str, Any]]:
         return []
 
 
+def build_remotion_master_timeline_props(
+    aligned_beats: List[Dict[str, Any]],
+    shots_by_id: Dict[str, Tuple[int, Dict[str, Any]]],
+    shots_dir: Path,
+    total_dur: float,
+    genre: str,
+    title: str,
+    source_name: str,
+    story_metrics: Dict[str, Any],
+    caption_bursts: List[Dict[str, Any]],
+    fps: int = 24,
+) -> Dict[str, Any]:
+    """
+    Construye el paquete completo de props para `TikTokRadarMaster` en Remotion:
+    - Beats infográficos -> `remotion_graphic` directo en `<Sequence>` (sin MP4 intermedios).
+    - Beats con vídeo/imagen en `shots/` -> `flow_video` / `flow_image` vía `<OffthreadVideo>` / `<Img>`.
+    - Beats Flow sin archivo local -> `editorial_story` (`Editorial25DStoryBeat` táctil 2.5D, cero cajas HUD).
+    """
+    theme = _resolve_genre_theme(genre)
+    vis = THEME_VISUALS.get(theme, THEME_VISUALS["universal"])
+    raw_vis_style = str(story_metrics.get("visualStyle") or "").lower().strip()
+    is_blocky_scholar = raw_vis_style == "blocky_scholar_cinema"
+    is_clean_3d = is_blocky_scholar or theme.startswith("edutainment_") or raw_vis_style == "clean_3d_cinema"
+    visual_style = (
+        "blocky_scholar_cinema"
+        if is_blocky_scholar
+        else ("clean_3d_cinema" if is_clean_3d else "editorial_25d")
+    )
+    brick_plaque_str = str(story_metrics.get("brickPlaque") or source_name or "").strip()[:24]
+    dissolve_dur = 0.30
+    master_beats: List[Dict[str, Any]] = []
+    floating_facts: List[Dict[str, Any]] = []
+    badge_win: Optional[Tuple[float, float]] = None
+    total_beats_n = max(1, len(aligned_beats))
+
+    for idx, b in enumerate(aligned_beats):
+        sid = str(b.get("shot_id") or f"SH{idx + 1:02d}")
+        s_idx, s_obj = shots_by_id.get(
+            sid, (idx, {"id": sid, "render_mode": "flow", "type": b.get("role", "")})
+        )
+        followed_by_dissolve = (
+            idx + 1 < len(aligned_beats)
+            and aligned_beats[idx + 1].get("transition_in") == "dissolve"
+        )
+        seq_dur = round(float(b["duration_sec"]) + (dissolve_dur if followed_by_dissolve else 0.0), 3)
+        transition_in = "dissolve" if (idx > 0 and b.get("transition_in") == "dissolve") else "cut"
+        punch_in = bool(b.get("variant") == "punch_in")
+        zoom_dir = "in" if idx % 2 == 0 else "out"
+
+        raw_mp4 = shots_dir / f"{sid}.mp4"
+        has_valid_raw = raw_mp4.exists() and raw_mp4.stat().st_size > 25_000
+        still_img = None if has_valid_raw else _find_still_image_for_shot(raw_mp4)
+        is_infographic = s_obj.get("render_mode") in ("infographic", "remotion")
+
+        beat_shot = dict(s_obj)
+        if b.get("text"):
+            beat_shot["narrative_excerpt"] = b["text"]
+
+        if is_blocky_scholar and not has_valid_raw and still_img is None:
+            from editorial_director import infer_blocky_scholar_stage_props
+            blocky_props = infer_blocky_scholar_stage_props(
+                beat_text=str(b.get("text") or title),
+                beat_idx=idx,
+                total_beats=total_beats_n,
+                genre=genre,
+                title=title,
+                brick_plaque=brick_plaque_str,
+                punch_in=punch_in,
+                music_drop=bool(b.get("music_drop")),
+            )
+            blocky_props["shotId"] = sid
+            blocky_props["durationInFrames"] = max(24, int(round(seq_dur * fps)))
+            master_beats.append({
+                "beatId": str(b.get("beat_id") or f"B{idx + 1:02d}"),
+                "shotId": sid,
+                "startSec": round(float(b["start_sec"]), 3),
+                "durationSec": round(float(b["duration_sec"]), 3),
+                "transitionIn": "cut",
+                "renderKind": "blocky_scholar_stage",
+                "compositionId": "BlockyScholarStage",
+                "componentProps": blocky_props,
+                "punchIn": punch_in,
+                "zoomDirection": zoom_dir,
+            })
+        elif (is_infographic and not (is_clean_3d and (has_valid_raw or still_img is not None))) or (
+            not has_valid_raw and still_img is None and _is_remotion_tech_shot(s_obj, s_idx)
+        ):
+            job = _build_remotion_job_for_shot(
+                shot_info=beat_shot,
+                shot_idx=s_idx,
+                genre=genre,
+                title=title,
+                story_metrics=story_metrics,
+                target_dur=seq_dur,
+                norm_mp4=shots_dir / f"_virt_{sid}.mp4",
+                fps=fps,
+            )
+            master_beats.append({
+                "beatId": str(b.get("beat_id") or f"B{idx + 1:02d}"),
+                "shotId": sid,
+                "startSec": round(float(b["start_sec"]), 3),
+                "durationSec": round(float(b["duration_sec"]), 3),
+                "transitionIn": transition_in,
+                "renderKind": "npc_3d_stage" if job["compositionId"] == "Edutainment3DNpcStage" else "remotion_graphic",
+                "compositionId": job["compositionId"],
+                "componentProps": job["inputProps"],
+                "punchIn": punch_in,
+                "zoomDirection": zoom_dir,
+            })
+        elif has_valid_raw:
+            try:
+                raw_dur = probe_duration(raw_mp4)
+            except Exception:
+                raw_dur = 6.0
+            master_beats.append({
+                "beatId": str(b.get("beat_id") or f"B{idx + 1:02d}"),
+                "shotId": sid,
+                "startSec": round(float(b["start_sec"]), 3),
+                "durationSec": round(float(b["duration_sec"]), 3),
+                "transitionIn": transition_in,
+                "renderKind": "flow_video",
+                "mediaUrl": to_remotion_local_media(raw_mp4),
+                "rawDurationSec": round(max(1.5, raw_dur), 3),
+                "startTrimSec": round(float(b.get("start_trim") or 0.0), 3),
+                "punchIn": punch_in,
+                "zoomDirection": zoom_dir,
+                "componentProps": {"accentColor": vis["accentColor"]},
+            })
+            if badge_win is None and float(b["start_sec"]) >= 2.2 and float(b["duration_sec"]) >= 2.6:
+                st_b = round(float(b["start_sec"]) + 0.25, 2)
+                en_b = round(min(float(b["end_sec"]) - 0.15, st_b + 3.6), 2)
+                if en_b - st_b >= 1.8:
+                    badge_win = (st_b, en_b)
+        elif still_img is not None:
+            master_beats.append({
+                "beatId": str(b.get("beat_id") or f"B{idx + 1:02d}"),
+                "shotId": sid,
+                "startSec": round(float(b["start_sec"]), 3),
+                "durationSec": round(float(b["duration_sec"]), 3),
+                "transitionIn": transition_in,
+                "renderKind": "flow_image",
+                "mediaUrl": to_remotion_local_media(still_img),
+                "punchIn": punch_in,
+                "zoomDirection": zoom_dir,
+                "componentProps": {"accentColor": vis["accentColor"]},
+            })
+            if badge_win is None and float(b["start_sec"]) >= 2.2 and float(b["duration_sec"]) >= 2.6:
+                st_b = round(float(b["start_sec"]) + 0.25, 2)
+                en_b = round(min(float(b["end_sec"]) - 0.15, st_b + 3.6), 2)
+                if en_b - st_b >= 1.8:
+                    badge_win = (st_b, en_b)
+        else:
+            if is_clean_3d:
+                raw_stage_props = dict(s_obj.get("remotion_props") or {})
+                # En beats de acción 3D pura (no SH03/SH10/SH11), despejar textos flotantes para mantener 90%+ arte limpio
+                if sid not in ("SH03", "SH10", "SH11"):
+                    raw_stage_props["floatingMetric"] = ""
+                    raw_stage_props["floatingLabel"] = ""
+                raw_stage_props["shotId"] = sid
+                raw_stage_props["punchIn"] = punch_in
+                if s_obj.get("world_kind"):
+                    raw_stage_props["worldKind"] = s_obj["world_kind"]
+                if s_obj.get("scene_variant"):
+                    raw_stage_props["sceneVariant"] = s_obj["scene_variant"]
+                stage_3d_props = build_category_props(
+                    genre=genre,
+                    title=s_obj.get("title") or title,
+                    subtitle=b.get("text") or title,
+                    duration_frames=max(24, int(round(seq_dur * fps))),
+                    composition_id="Edutainment3DNpcStage",
+                    extra_props=raw_stage_props,
+                )
+                master_beats.append({
+                    "beatId": str(b.get("beat_id") or f"B{idx + 1:02d}"),
+                    "shotId": sid,
+                    "startSec": round(float(b["start_sec"]), 3),
+                    "durationSec": round(float(b["duration_sec"]), 3),
+                    "transitionIn": transition_in,
+                    "renderKind": "npc_3d_stage",
+                    "compositionId": "Edutainment3DNpcStage",
+                    "componentProps": stage_3d_props,
+                    "punchIn": punch_in,
+                    "zoomDirection": zoom_dir,
+                })
+            else:
+                story_props = build_category_props(
+                    genre=genre,
+                    title=s_obj.get("title") or title,
+                    subtitle=b.get("text") or s_obj.get("narrative_excerpt") or title,
+                    duration_frames=max(24, int(round(seq_dur * fps))),
+                    composition_id="Editorial25DStoryBeat",
+                    extra_props={
+                        "shotId": sid,
+                        "kicker": str(b.get("role") or "SECUENCIA DOCUMENTAL"),
+                        "narrativeExcerpt": b.get("text") or s_obj.get("narrative_excerpt") or title,
+                        "visualAction": s_obj.get("action") or s_obj.get("type") or "RECONSTRUCCIÓN DOCUMENTAL",
+                        "actNumber": int(b.get("act") or 2),
+                        "punchIn": punch_in,
+                        "sourceStamp": source_name,
+                    },
+                )
+                master_beats.append({
+                    "beatId": str(b.get("beat_id") or f"B{idx + 1:02d}"),
+                    "shotId": sid,
+                    "startSec": round(float(b["start_sec"]), 3),
+                    "durationSec": round(float(b["duration_sec"]), 3),
+                    "transitionIn": transition_in,
+                    "renderKind": "editorial_story",
+                    "compositionId": "Editorial25DStoryBeat",
+                    "componentProps": story_props,
+                    "punchIn": punch_in,
+                    "zoomDirection": zoom_dir,
+                })
+
+    if is_clean_3d and badge_win is None and total_dur >= 4.0:
+        st_clean = 1.8 if total_dur >= 8.0 else 0.6
+        en_clean = min(round(total_dur - 0.3, 2), round(st_clean + 3.4, 2))
+        if en_clean - st_clean >= 1.4:
+            badge_win = (st_clean, en_clean)
+
+    if is_clean_3d:
+        extracted_nums = list(story_metrics.get("extractedNumbers") or [])
+        if extracted_nums and any(mb["renderKind"] in ("flow_video", "flow_image") for mb in master_beats):
+            flow_candidates = [
+                mb for mb in master_beats
+                if mb["renderKind"] in ("flow_video", "flow_image")
+                and mb["startSec"] >= 6.5
+                and mb["durationSec"] >= 2.2
+            ]
+            for f_idx, f_mb in enumerate(flow_candidates[:2]):
+                if f_idx < len(extracted_nums):
+                    f_st = round(float(f_mb["startSec"]) + 0.25, 2)
+                    f_en = round(min(float(f_mb["startSec"]) + float(f_mb["durationSec"]) - 0.2, f_st + 2.4), 2)
+                    if f_en - f_st >= 1.2:
+                        floating_facts.append({
+                            "startSec": f_st,
+                            "endSec": f_en,
+                            "metric": str(extracted_nums[f_idx]).upper()[:22],
+                            "label": "DATO MEDIDO",
+                        })
+
+    source_badge_payload = (
+        {
+            "sourceName": source_name,
+            "genre": genre,
+            "startSec": badge_win[0],
+            "endSec": badge_win[1],
+        }
+        if badge_win is not None
+        else None
+    )
+
+    return {
+        "durationInFrames": max(24, int(round(total_dur * fps))),
+        "totalDurationSec": round(total_dur, 3),
+        "visualStyle": visual_style,
+        "beats": master_beats,
+        "captionBursts": caption_bursts,
+        "sourceBadge": source_badge_payload,
+        "floatingFacts": floating_facts,
+        "accentColor": vis["accentColor"],
+    }
+
+
 def assemble_final_video(
     delivery_dir: Path,
     force_rebuild: bool = False,
     clean_cache: bool = False,
+    render_engine: str = "auto",
 ) -> Path:
     meta_file = delivery_dir / "metadata.json"
     if not meta_file.exists():
@@ -1758,125 +2221,16 @@ def assemble_final_video(
         except Exception:
             cache_valid = False
 
-    # 2. Normalizar los beats (duración exacta + dissolve tail de 0.30s SOLO en cortes entre actos)
     dissolve_dur = 0.30
     shots_by_id: Dict[str, Tuple[int, Dict[str, Any]]] = {
         str(s.get("id")): (i, s) for i, s in enumerate(shots) if s.get("id")
     }
-    clip_durations: List[float] = []
-    for i, b in enumerate(aligned_beats):
-        followed_by_dissolve = (i + 1 < len(aligned_beats) and aligned_beats[i + 1].get("transition_in") == "dissolve")
-        clip_durations.append(round(b["duration_sec"] + (dissolve_dur if followed_by_dissolve else 0.0), 3))
-
-    norm_clips: List[Path] = []
     genre = meta.get("genre", "G1")
     title = meta.get("title", "")
     story_metrics = meta.get("story_metrics") or {}
-    log(f"2/4 Procesando {len(aligned_beats)} beats editoriales (hard cuts + Remotion 2.5D para {genre})...")
-    reused_all_clips = cache_valid
-    clip_cache_hits: List[Optional[float]] = [None] * len(aligned_beats)
-    remotion_batch_jobs: List[Dict[str, Any]] = []
+    dissolve_times = [b["start_sec"] for b in aligned_beats if b.get("transition_in") == "dissolve"]
 
-    for idx, b in enumerate(aligned_beats):
-        sid = str(b.get("shot_id") or f"SH{idx + 1:02d}")
-        s_idx, s_obj = shots_by_id.get(sid, (idx, {"id": sid, "render_mode": "flow", "type": b.get("role", "")}))
-        raw_mp4 = shots_dir / f"{sid}.mp4"
-        norm_mp4 = work_dir / f"norm_{b['beat_id']}.mp4"
-        target_dur = clip_durations[idx]
-
-        use_cache = False
-        if cache_valid and norm_mp4.exists() and norm_mp4.stat().st_size > 25_000:
-            try:
-                cached_dur = probe_duration(norm_mp4)
-                if abs(cached_dur - target_dur) <= 0.18:
-                    use_cache = True
-                    clip_cache_hits[idx] = cached_dur
-            except Exception:
-                use_cache = False
-
-        if not use_cache:
-            reused_all_clips = False
-            is_infographic = (s_obj.get("render_mode") in ("infographic", "remotion"))
-            has_valid_raw = raw_mp4.exists() and raw_mp4.stat().st_size > 25_000
-            has_still = False if has_valid_raw else (_find_still_image_for_shot(raw_mp4) is not None)
-            if HAS_REMOTION and (is_infographic or (not has_valid_raw and not has_still)) and _is_remotion_tech_shot(s_obj, s_idx):
-                beat_shot = dict(s_obj)
-                if b.get("text"):
-                    beat_shot["narrative_excerpt"] = b["text"]
-                remotion_batch_jobs.append(
-                    _build_remotion_job_for_shot(
-                        shot_info=beat_shot,
-                        shot_idx=s_idx,
-                        genre=genre,
-                        title=title,
-                        story_metrics=story_metrics,
-                        target_dur=target_dur,
-                        norm_mp4=norm_mp4,
-                        fps=24,
-                    )
-                )
-
-    if remotion_batch_jobs:
-        log(f"   [REMOTION-BATCH] Renderizando {len(remotion_batch_jobs)} escenas en lote (bundle cacheado + 1 Chromium)...")
-        render_remotion_batch(remotion_batch_jobs, concurrency=2, crf=14)
-
-    for idx, b in enumerate(aligned_beats):
-        sid = str(b.get("shot_id") or f"SH{idx + 1:02d}")
-        s_idx, s_obj = shots_by_id.get(sid, (idx, {"id": sid, "render_mode": "flow", "type": b.get("role", "")}))
-        raw_mp4 = shots_dir / f"{sid}.mp4"
-        norm_mp4 = work_dir / f"norm_{b['beat_id']}.mp4"
-        target_dur = clip_durations[idx]
-        cached_dur = clip_cache_hits[idx]
-
-        if cached_dur is not None:
-            log(f"   [CACHÉ] Beat {b['beat_id']} ({sid}) reutilizado desde caché ({cached_dur:.2f}s).")
-        elif norm_mp4.exists() and norm_mp4.stat().st_size > 10_000 and any(j["outputLocation"] == str(norm_mp4) for j in remotion_batch_jobs):
-            log(f"   [REMOTION-BATCH] Beat {b['beat_id']} ({sid}) listo ({target_dur:.2f}s).")
-        else:
-            shot_payload = (
-                {**s_obj, "remotion_props": dict(story_metrics)}
-                if (story_metrics and not s_obj.get("remotion_props"))
-                else dict(s_obj)
-            )
-            if b.get("text"):
-                shot_payload["narrative_excerpt"] = b["text"]
-            prepare_normalized_shot(
-                shot_payload,
-                s_idx,
-                raw_mp4,
-                norm_mp4,
-                target_dur,
-                genre=genre,
-                title=title,
-                start_trim=float(b.get("start_trim") or 0.0),
-                punch_in=(b.get("variant") == "punch_in"),
-            )
-
-        norm_clips.append(norm_mp4)
-
-    # 3. Ensamblar timeline editorial (hard cuts dentro de cada acto + dissolves únicamente entre actos)
-    silent_xfade_mp4 = work_dir / "video_xfade_silent.mp4"
-    use_xfade_cache = (
-        cache_valid
-        and reused_all_clips
-        and silent_xfade_mp4.exists()
-        and silent_xfade_mp4.stat().st_size > 100_000
-    )
-    if use_xfade_cache:
-        log("3/4 [CACHÉ] Timeline editorial Audio-First reutilizado desde caché modular.")
-        dissolve_times = [b["start_sec"] for b in aligned_beats if b.get("transition_in") == "dissolve"]
-    else:
-        log("3/4 Ensamblando timeline Audio-First (hard cuts + dissolves entre actos)...")
-        dissolve_times = build_editorial_timeline_video(
-            norm_clips, clip_durations, aligned_beats, silent_xfade_mp4, dissolve_dur=dissolve_dur
-        )
-
-    try:
-        manifest_path.write_text(json.dumps({"hash": curr_hash}, indent=2), encoding="utf-8")
-    except Exception:
-        pass
-
-    # 4. Construir ventana Music Drop + paleta SFX diegética y mezclar audio (-14.0 LUFS)
+    # Construir ventana Music Drop + paleta SFX diegética y mezclar audio (-14.0 LUFS) en FFmpeg
     drop_beat = next((b for b in aligned_beats if b.get("music_drop")), None)
     music_drop_window: Optional[Tuple[float, float]] = None
     if drop_beat:
@@ -1904,7 +2258,7 @@ def assemble_final_video(
     audio_manifest_path = work_dir / "audio_cache_manifest.json"
     v_stat = voice_mp3.stat()
     audio_hash = hashlib.sha256(json.dumps({
-        "version": "veritasium_audio_v6",
+        "version": "veritasium_audio_v9_pe_ost",
         "voice_size": v_stat.st_size,
         "voice_mtime_ns": v_stat.st_mtime_ns,
         "genre": genre,
@@ -1921,9 +2275,9 @@ def assemble_final_video(
             audio_cached = False
 
     if audio_cached:
-        log("4/4 [CACHÉ] Audio masterizado -14.0 LUFS reutilizado desde caché modular.")
+        log("2/4 [CACHÉ] Audio masterizado -14.0 LUFS reutilizado desde caché modular.")
     else:
-        log("4/4 Sintetizando banda sonora Epidemic Sound + Music Drop + SFX diegéticos (-14.0 LUFS)...")
+        log("2/4 Sintetizando banda sonora Epidemic Sound + Music Drop + SFX diegéticos (-14.0 LUFS)...")
         synthesize_broadcast_audio_master(
             voice_mp3,
             total_dur,
@@ -1938,101 +2292,306 @@ def assemble_final_video(
         except Exception:
             pass
 
-    # Calcular ventana sin colisión para source_badge.png sobre un beat Flow limpio
-    badge_png = work_dir / "source_badge.png"
-    has_badge = False
-    badge_win: Optional[Tuple[float, float]] = None
-    for b in aligned_beats:
-        sid = str(b.get("shot_id") or "")
-        _, s_obj = shots_by_id.get(sid, (0, {}))
-        if s_obj.get("render_mode") == "flow" and b["start_sec"] >= 2.2 and b["duration_sec"] >= 2.6:
-            st_b = round(b["start_sec"] + 0.25, 2)
-            en_b = round(min(b["end_sec"] - 0.15, st_b + 3.6), 2)
-            if en_b - st_b >= 1.8:
-                badge_win = (st_b, en_b)
-                break
-
-    if badge_win:
-        try:
-            generate_verified_source_card(source_name, genre, badge_png)
-            has_badge = badge_png.exists()
-        except Exception as e:
-            log(f"Aviso al generar tarjeta de fuente verificada: {e}")
-
     final_mp4 = delivery_dir / "NOTICIERO_FINAL_62S.mp4"
     master_manifest_path = work_dir / "master_cache_manifest.json"
-    ass_bytes = ass_path.read_bytes() if ass_path.exists() else b""
-    badge_bytes = badge_png.read_bytes() if has_badge and badge_png.exists() else b""
-    master_hash = hashlib.sha256(
-        f"{curr_hash}|{audio_hash}|{source_name}|{genre}|{badge_win}|veritasium_editorial_v6".encode("utf-8") + ass_bytes + badge_bytes
-    ).hexdigest()[:16]
-
+    engine_choice = (render_engine or os.environ.get("TIKTOK_RENDER_ENGINE") or "auto").lower().strip()
+    prefer_remotion_master = HAS_REMOTION and engine_choice in ("auto", "remotion")
+    rendered_master_via_remotion = False
     master_cached = False
-    if (
-        not force_rebuild
-        and use_xfade_cache
-        and audio_cached
-        and final_mp4.exists()
-        and final_mp4.stat().st_size > 100_000
-        and master_manifest_path.exists()
-    ):
-        try:
-            old_master_hash = json.loads(master_manifest_path.read_text(encoding="utf-8")).get("hash")
-            master_cached = (old_master_hash == master_hash)
-        except Exception:
-            master_cached = False
 
-    if master_cached:
-        log(f"   [CACHÉ] Máster final sin cambios; reutilizando {final_mp4.name}.")
-    else:
-        log(f"Quemando subtítulos Kinetic{' y acreditación oficial sin colisión' if has_badge else ''} en máster final...")
-        if has_badge and badge_win is not None:
-            b_st, b_en = badge_win
-            fade_out_st = max(b_st + 0.4, b_en - 0.30)
-            vf_complex = (
-                f"[2:v]format=rgba,fade=t=in:st={b_st:.2f}:d=0.30:alpha=1,fade=t=out:st={fade_out_st:.2f}:d=0.30:alpha=1[badge_fade];"
-                f"[0:v][badge_fade]overlay=x=68:y=168:enable='between(t,{b_st:.2f},{b_en:.2f})'[v_badged];"
-                f"[v_badged]ass={ass_path}[vout]"
-            )
-            cmd_final = [
-                "ffmpeg", "-y",
-                "-i", str(silent_xfade_mp4),
-                "-i", str(master_audio_m4a),
-                "-loop", "1", "-t", f"{b_en + 0.5:.2f}", "-i", str(badge_png),
-                "-filter_complex", vf_complex,
-                "-map", "[vout]",
-                "-map", "1:a:0",
-                "-t", f"{total_dur:.3f}",
-                "-r", "24",
-                "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p", "-preset", "medium",
-                "-crf", "20", "-maxrate", "5500k", "-bufsize", "11000k",
-                "-c:a", "copy",
-                "-movflags", "+faststart",
-                str(final_mp4),
-            ]
-        else:
-            cmd_final = [
-                "ffmpeg", "-y",
-                "-i", str(silent_xfade_mp4),
-                "-i", str(master_audio_m4a),
-                "-vf", f"ass={ass_path}",
-                "-map", "0:v:0",
-                "-map", "1:a:0",
-                "-t", f"{total_dur:.3f}",
-                "-r", "24",
-                "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p", "-preset", "medium",
-                "-crf", "20", "-maxrate", "5500k", "-bufsize", "11000k",
-                "-c:a", "copy",
-                "-movflags", "+faststart",
-                str(final_mp4),
-            ]
-        subprocess.run(cmd_final, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if prefer_remotion_master:
+        is_blocky_ep = (
+            str(meta.get("visual_style") or story_metrics.get("visualStyle") or "").lower().strip()
+            == "blocky_scholar_cinema"
+        )
+        caption_bursts = build_kinetic_caption_bursts(
+            script,
+            total_dur,
+            voice_audio=voice_mp3,
+            sentence_boundaries_file=sentence_bounds_file if sentence_bounds_file.exists() else None,
+            word_boundaries_file=word_bounds_file if word_bounds_file.exists() else None,
+            max_words_per_burst=(2 if is_blocky_ep else 3),
+        )
+        master_props = build_remotion_master_timeline_props(
+            aligned_beats=aligned_beats,
+            shots_by_id=shots_by_id,
+            shots_dir=shots_dir,
+            total_dur=total_dur,
+            genre=genre,
+            title=title,
+            source_name=source_name,
+            story_metrics=story_metrics,
+            caption_bursts=caption_bursts,
+            fps=24,
+        )
         try:
-            master_manifest_path.write_text(json.dumps({"hash": master_hash}, indent=2), encoding="utf-8")
+            (work_dir / "remotion_master_props.json").write_text(
+                json.dumps(master_props, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
         except Exception:
             pass
 
+        remotion_visual_mp4 = work_dir / "remotion_visual_master.mp4"
+        remotion_master_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "engine": "remotion_master_v1",
+                    "curr_hash": curr_hash,
+                    "audio_hash": audio_hash,
+                    "props": master_props,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+
+        if (
+            not force_rebuild
+            and audio_cached
+            and final_mp4.exists()
+            and final_mp4.stat().st_size > 100_000
+            and master_manifest_path.exists()
+        ):
+            try:
+                old_master_hash = json.loads(master_manifest_path.read_text(encoding="utf-8")).get("hash")
+                master_cached = (old_master_hash == remotion_master_hash)
+            except Exception:
+                master_cached = False
+
+        if master_cached:
+            log(f"3/4 [CACHÉ] Máster Remotion (`TikTokRadarMaster`) sin cambios; reutilizando {final_mp4.name}.")
+            rendered_master_via_remotion = True
+        else:
+            log(
+                f"3/4 [REMOTION-MASTER] Renderizando episodio completo ({len(aligned_beats)} beats + "
+                f"{len(caption_bursts)} ráfagas cinéticas) en 1 sola pasada nativa React/Remotion..."
+            )
+            remotion_ok = render_remotion_master_episode(
+                output_mp4=remotion_visual_mp4,
+                master_props=master_props,
+                concurrency=2,
+                crf=18,
+                timeout_sec=7200,
+            )
+            if remotion_ok and remotion_visual_mp4.exists() and remotion_visual_mp4.stat().st_size > 50_000:
+                log("4/4 [MUX] Uniendo vídeo maestro Remotion + audio -14.0 LUFS sin recodificar (-c:v copy -c:a copy)...")
+                cmd_mux = [
+                    "ffmpeg", "-y",
+                    "-i", str(remotion_visual_mp4),
+                    "-i", str(master_audio_m4a),
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-t", f"{total_dur:.3f}",
+                    "-c:v", "copy",
+                    "-c:a", "copy",
+                    "-movflags", "+faststart",
+                    str(final_mp4),
+                ]
+                subprocess.run(cmd_mux, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                rendered_master_via_remotion = True
+                try:
+                    manifest_path.write_text(json.dumps({"hash": curr_hash}, indent=2), encoding="utf-8")
+                    master_manifest_path.write_text(
+                        json.dumps({"hash": remotion_master_hash, "engine": "remotion_master_v1"}, indent=2),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
+            else:
+                log("⚠️ Aviso: fallo puntual en TikTokRadarMaster; activando motor FFmpeg NLE de respaldo...")
+
+    if not rendered_master_via_remotion:
+        # Motor FFmpeg NLE de respaldo (conservado para resiliencia o --render-engine ffmpeg)
+        clip_durations: List[float] = []
+        for i, b in enumerate(aligned_beats):
+            followed_by_dissolve = (i + 1 < len(aligned_beats) and aligned_beats[i + 1].get("transition_in") == "dissolve")
+            clip_durations.append(round(b["duration_sec"] + (dissolve_dur if followed_by_dissolve else 0.0), 3))
+
+        norm_clips: List[Path] = []
+        log(f"3/4 [FFMPEG-FALLBACK] Procesando {len(aligned_beats)} beats editoriales para {genre}...")
+        reused_all_clips = cache_valid
+        clip_cache_hits: List[Optional[float]] = [None] * len(aligned_beats)
+        remotion_batch_jobs: List[Dict[str, Any]] = []
+
+        for idx, b in enumerate(aligned_beats):
+            sid = str(b.get("shot_id") or f"SH{idx + 1:02d}")
+            s_idx, s_obj = shots_by_id.get(sid, (idx, {"id": sid, "render_mode": "flow", "type": b.get("role", "")}))
+            raw_mp4 = shots_dir / f"{sid}.mp4"
+            norm_mp4 = work_dir / f"norm_{b['beat_id']}.mp4"
+            target_dur = clip_durations[idx]
+
+            use_cache = False
+            if cache_valid and norm_mp4.exists() and norm_mp4.stat().st_size > 25_000:
+                try:
+                    cached_dur = probe_duration(norm_mp4)
+                    if abs(cached_dur - target_dur) <= 0.18:
+                        use_cache = True
+                        clip_cache_hits[idx] = cached_dur
+                except Exception:
+                    use_cache = False
+
+            if not use_cache:
+                reused_all_clips = False
+                is_infographic = (s_obj.get("render_mode") in ("infographic", "remotion"))
+                has_valid_raw = raw_mp4.exists() and raw_mp4.stat().st_size > 25_000
+                has_still = False if has_valid_raw else (_find_still_image_for_shot(raw_mp4) is not None)
+                if HAS_REMOTION and (is_infographic or (not has_valid_raw and not has_still)) and _is_remotion_tech_shot(s_obj, s_idx):
+                    beat_shot = dict(s_obj)
+                    if b.get("text"):
+                        beat_shot["narrative_excerpt"] = b["text"]
+                    remotion_batch_jobs.append(
+                        _build_remotion_job_for_shot(
+                            shot_info=beat_shot,
+                            shot_idx=s_idx,
+                            genre=genre,
+                            title=title,
+                            story_metrics=story_metrics,
+                            target_dur=target_dur,
+                            norm_mp4=norm_mp4,
+                            fps=24,
+                        )
+                    )
+
+        if remotion_batch_jobs:
+            render_remotion_batch(remotion_batch_jobs, concurrency=2, crf=14)
+
+        for idx, b in enumerate(aligned_beats):
+            sid = str(b.get("shot_id") or f"SH{idx + 1:02d}")
+            s_idx, s_obj = shots_by_id.get(sid, (idx, {"id": sid, "render_mode": "flow", "type": b.get("role", "")}))
+            raw_mp4 = shots_dir / f"{sid}.mp4"
+            norm_mp4 = work_dir / f"norm_{b['beat_id']}.mp4"
+            target_dur = clip_durations[idx]
+            cached_dur = clip_cache_hits[idx]
+
+            if cached_dur is None and not (norm_mp4.exists() and norm_mp4.stat().st_size > 10_000 and any(j["outputLocation"] == str(norm_mp4) for j in remotion_batch_jobs)):
+                shot_payload = (
+                    {**s_obj, "remotion_props": dict(story_metrics)}
+                    if (story_metrics and not s_obj.get("remotion_props"))
+                    else dict(s_obj)
+                )
+                if b.get("text"):
+                    shot_payload["narrative_excerpt"] = b["text"]
+                prepare_normalized_shot(
+                    shot_payload,
+                    s_idx,
+                    raw_mp4,
+                    norm_mp4,
+                    target_dur,
+                    genre=genre,
+                    title=title,
+                    start_trim=float(b.get("start_trim") or 0.0),
+                    punch_in=(b.get("variant") == "punch_in"),
+                )
+            norm_clips.append(norm_mp4)
+
+        silent_xfade_mp4 = work_dir / "video_xfade_silent.mp4"
+        use_xfade_cache = (
+            cache_valid
+            and reused_all_clips
+            and silent_xfade_mp4.exists()
+            and silent_xfade_mp4.stat().st_size > 100_000
+        )
+        if not use_xfade_cache:
+            build_editorial_timeline_video(
+                norm_clips, clip_durations, aligned_beats, silent_xfade_mp4, dissolve_dur=dissolve_dur
+            )
+        try:
+            manifest_path.write_text(json.dumps({"hash": curr_hash}, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+        badge_png = work_dir / "source_badge.png"
+        has_badge = False
+        badge_win_fb: Optional[Tuple[float, float]] = None
+        for b in aligned_beats:
+            sid = str(b.get("shot_id") or "")
+            _, s_obj = shots_by_id.get(sid, (0, {}))
+            if s_obj.get("render_mode") == "flow" and b["start_sec"] >= 2.2 and b["duration_sec"] >= 2.6:
+                st_b = round(b["start_sec"] + 0.25, 2)
+                en_b = round(min(b["end_sec"] - 0.15, st_b + 3.6), 2)
+                if en_b - st_b >= 1.8:
+                    badge_win_fb = (st_b, en_b)
+                    break
+
+        if badge_win_fb:
+            try:
+                generate_verified_source_card(source_name, genre, badge_png)
+                has_badge = badge_png.exists()
+            except Exception as e:
+                log(f"Aviso al generar tarjeta de fuente verificada: {e}")
+
+        ass_bytes = ass_path.read_bytes() if ass_path.exists() else b""
+        badge_bytes = badge_png.read_bytes() if has_badge and badge_png.exists() else b""
+        master_hash = hashlib.sha256(
+            f"{curr_hash}|{audio_hash}|{source_name}|{genre}|{badge_win_fb}|veritasium_editorial_v6".encode("utf-8") + ass_bytes + badge_bytes
+        ).hexdigest()[:16]
+
+        if (
+            not force_rebuild
+            and use_xfade_cache
+            and audio_cached
+            and final_mp4.exists()
+            and final_mp4.stat().st_size > 100_000
+            and master_manifest_path.exists()
+        ):
+            try:
+                old_master_hash = json.loads(master_manifest_path.read_text(encoding="utf-8")).get("hash")
+                master_cached = (old_master_hash == master_hash)
+            except Exception:
+                master_cached = False
+
+        if not master_cached:
+            if has_badge and badge_win_fb is not None:
+                b_st, b_en = badge_win_fb
+                fade_out_st = max(b_st + 0.4, b_en - 0.30)
+                vf_complex = (
+                    f"[2:v]format=rgba,fade=t=in:st={b_st:.2f}:d=0.30:alpha=1,fade=t=out:st={fade_out_st:.2f}:d=0.30:alpha=1[badge_fade];"
+                    f"[0:v][badge_fade]overlay=x=68:y=168:enable='between(t,{b_st:.2f},{b_en:.2f})'[v_badged];"
+                    f"[v_badged]ass={ass_path}[vout]"
+                )
+                cmd_final = [
+                    "ffmpeg", "-y",
+                    "-i", str(silent_xfade_mp4),
+                    "-i", str(master_audio_m4a),
+                    "-loop", "1", "-t", f"{b_en + 0.5:.2f}", "-i", str(badge_png),
+                    "-filter_complex", vf_complex,
+                    "-map", "[vout]",
+                    "-map", "1:a:0",
+                    "-t", f"{total_dur:.3f}",
+                    "-r", "24",
+                    "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p", "-preset", "medium",
+                    "-crf", "20", "-maxrate", "5500k", "-bufsize", "11000k",
+                    "-c:a", "copy",
+                    "-movflags", "+faststart",
+                    str(final_mp4),
+                ]
+            else:
+                cmd_final = [
+                    "ffmpeg", "-y",
+                    "-i", str(silent_xfade_mp4),
+                    "-i", str(master_audio_m4a),
+                    "-vf", f"ass={ass_path}",
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-t", f"{total_dur:.3f}",
+                    "-r", "24",
+                    "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p", "-preset", "medium",
+                    "-crf", "20", "-maxrate", "5500k", "-bufsize", "11000k",
+                    "-c:a", "copy",
+                    "-movflags", "+faststart",
+                    str(final_mp4),
+                ]
+            subprocess.run(cmd_final, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                master_manifest_path.write_text(
+                    json.dumps({"hash": master_hash, "engine": "ffmpeg_nle_fallback"}, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+
     try:
+        meta["render_engine"] = "remotion_master_v1" if rendered_master_via_remotion else "ffmpeg_nle_fallback"
         meta["beat_timeline"] = aligned_beats
         meta["max_sync_delta_sec"] = round(max_sync_delta, 3)
         meta["music_drop_window"] = list(music_drop_window) if music_drop_window else None
@@ -2097,14 +2656,25 @@ def assemble_final_video(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Ensamblador algorítmico NLE para TikTok Radar")
+    parser = argparse.ArgumentParser(description="Ensamblador algorítmico NLE (Remotion Master + Audio FFmpeg) para TikTok Radar")
     parser.add_argument("--dir", type=str, default=None, help="Carpeta de entrega a ensamblar")
-    parser.add_argument("--force-rebuild", action="store_true", help="Fuerza el re-renderizado completo de todos los planos sin usar caché")
+    parser.add_argument("--force-rebuild", action="store_true", help="Fuerza el re-renderizado completo sin usar caché")
     parser.add_argument("--clean-cache", action="store_true", help="Elimina _build_nle tras completar el ensamblado")
+    parser.add_argument(
+        "--render-engine",
+        choices=["auto", "remotion", "ffmpeg"],
+        default="auto",
+        help="Motor de composición visual: 'remotion' (TikTokRadarMaster por defecto) o 'ffmpeg' (respaldo legado)",
+    )
     args = parser.parse_args()
 
     delivery_dir = get_latest_delivery_dir(args.dir)
-    assemble_final_video(delivery_dir, force_rebuild=args.force_rebuild, clean_cache=args.clean_cache)
+    assemble_final_video(
+        delivery_dir,
+        force_rebuild=args.force_rebuild,
+        clean_cache=args.clean_cache,
+        render_engine=args.render_engine,
+    )
 
 
 if __name__ == "__main__":

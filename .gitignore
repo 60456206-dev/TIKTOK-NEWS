@@ -13,7 +13,10 @@ venv/
 .DS_Store
 
 # Node, Remotion & WhatsApp Bot
+node_modules
 node_modules/
+**/node_modules
+**/node_modules/
 package-lock.json
 !motion_engine/package-lock.json
 .wwebjs_cache/
@@ -23,3 +26,6 @@ _build_nle/
 qr_ascii.txt
 qr_raw.txt
 audio_assets/
+entregas/2026-*
+entregas/PRUEBA_*
+entregas/DEMO_*

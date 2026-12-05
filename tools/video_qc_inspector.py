@@ -233,6 +233,7 @@ class VideoQCInspector:
             "hook_safezone_ok": None,
             "subtitle_events_count": 0,
             "cover_present": cover_file.exists(),
+            "render_engine": "ffmpeg_nle",
             "editorial_issues": [],
             "missing_flow_shots": [],
         }
@@ -259,14 +260,22 @@ class VideoQCInspector:
         if meta_file.exists():
             try:
                 meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                safezone_qc["render_engine"] = str(meta.get("render_engine") or "ffmpeg_nle")
                 script_low = (meta.get("script") or "").lower()
                 if any(phrase in script_low for phrase in ["deja tus comentarios", "déjamelo en los comentarios", "comenta abajo"]):
                     safezone_qc["editorial_issues"].append("El guión contiene muletilla prohibida de pedir comentarios.")
+                is_remotion_master = "remotion" in safezone_qc["render_engine"].lower()
                 for s in meta.get("shots", []):
                     if s.get("render_mode") == "flow":
-                        raw_mp4 = shots_dir / f"{s.get('id')}.mp4"
-                        if not (raw_mp4.exists() and raw_mp4.stat().st_size > 25_000):
-                            safezone_qc["missing_flow_shots"].append(s.get("id"))
+                        sid = s.get("id")
+                        raw_mp4 = shots_dir / f"{sid}.mp4"
+                        has_mp4 = raw_mp4.exists() and raw_mp4.stat().st_size > 25_000
+                        has_still = is_remotion_master and any(
+                            (shots_dir / f"{sid}{ext}").exists() and (shots_dir / f"{sid}{ext}").stat().st_size > 15_000
+                            for ext in (".jpg", ".jpeg", ".png", ".webp")
+                        )
+                        if not (has_mp4 or has_still):
+                            safezone_qc["missing_flow_shots"].append(sid)
             except Exception:
                 pass
 
@@ -357,7 +366,19 @@ class VideoQCInspector:
             score -= 5
         missing_flow = sz.get("missing_flow_shots", [])
         if missing_flow:
-            warnings.append(f"{len(missing_flow)} plano(s) Flow ausentes sustituidos por fallback HUD: {', '.join(missing_flow[:8])}.")
+            is_edu_3d = str(self.metadata.get("content_mode") or "").lower() == "edutainment_3d_npc"
+            fb_label = (
+                "escena 3D NPC en Remotion"
+                if (is_edu_3d and "remotion" in str(sz.get("render_engine") or "").lower())
+                else (
+                    "escena Remotion Editorial 2.5D"
+                    if "remotion" in str(sz.get("render_engine") or "").lower()
+                    else "fallback HUD"
+                )
+            )
+            warnings.append(
+                f"{len(missing_flow)} plano(s) Flow ausentes sustituidos por {fb_label}: {', '.join(missing_flow[:8])}."
+            )
 
         # Veredicto final
         score = max(0, min(100, score))
