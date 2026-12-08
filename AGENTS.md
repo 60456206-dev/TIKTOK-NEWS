@@ -4,7 +4,7 @@ Antes de trabajar en este repositorio, lee `ESTADO_PROYECTO.md` y `SUPERVISOR_SE
 
 ## 1. Propósito del Repositorio (`TIKTOK-NEWS`)
 
-Este repositorio es el motor autónomo de producción del **Noticiero 3D de Alto Impacto** optimizado para monetización en TikTok (**> 60 segundos**, objetivo **61 a 65 segundos**).
+Este repositorio es el motor autónomo de producción del **Noticiero 3D de Alto Impacto** optimizado para monetización en TikTok (**> 60 segundos**, referencia **61 a 65 segundos** para temas sencillos y duración flexible para explicaciones complejas).
 
 Consta de 3 módulos principales en `tools/`:
 1. `pipeline_autonomo.py` (apoyado en `news_radar.py`): Rastrea **Xataka**, **BBC Mundo** y **El País**, redacta el guión de 61–65 s, genera los 13 prompts en estilo **Animación 3D Estilizada** (`prompt` + `fallback_prompt`) y sintetiza la locución con `edge-tts` (`es-MX-JorgeNeural`).
@@ -16,7 +16,7 @@ Consta de 3 módulos principales en `tools/`:
 
 - **No pedir micro-confirmaciones:** Ejecutar el diagnóstico, reparar cualquier bloqueo y entregar el resultado verificado (`PROTOCOLO_APROBACION_RAPIDA.md`).
 - **Verificación de Vídeo Final:** Todo máster (`NOTICIERO_FINAL_62S.mp4`) debe verificarse con `ffprobe` / `ffmpeg` confirmando:
-  - Duración `> 60.0 s` (estándar 61–65 s).
+  - Duración `> 60.0 s`. Para los episodios educativos, superar 65 s es válido cuando lo requiere la explicación.
   - Resolución `1080x1920` a `24 fps`.
   - Sonoridad integrada en torno a `-14.8 LUFS`.
 - **Cuidado de la Sesión `~/flow-profile`:** Nunca borrar las cookies de `~/flow-profile`. Solo limpiar archivos `SingletonLock`, `SingletonCookie` y `SingletonSocket` cuando no haya instancias activas de Chrome.
