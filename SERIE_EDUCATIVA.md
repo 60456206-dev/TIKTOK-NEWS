@@ -1,0 +1,82 @@
+# TikTok Radar · Paradojas e ingeniería
+
+## Plan de trabajo del 8 de diciembre de 2026
+
+1. Conectar AUTO, los dos turnos diarios y los pedidos temáticos al investigador y al auditor de guiones. Registrar la consulta, los artículos y su procedencia por episodio.
+2. Conservar las miniaturas 3D, la voz y los subtítulos. Animar geometría original en Remotion y dar a la presentadora una identidad reconocible.
+3. Instalar un calendario en el servidor de Perú (AWS usa UTC), con entrega del documento por WhatsApp y control de fallos.
+4. Conservar las dos entregas recientes, sus fuentes y el historial visual. Retirar vídeos de distribución y cachés de montaje antiguos con una lista previa de afectados.
+5. Probar las rutas, revisar el render, sincronizar y dejar anotados los resultados.
+
+## Dirección editorial
+
+Una paradoja por episodio. El espectador hace una predicción, ve el resultado inesperado y descubre el supuesto que explica la sorpresa. El guion sitúa la pregunta en su contexto histórico si las fuentes lo permiten. Cierra con una idea que el espectador pueda aplicar a otro ejemplo.
+
+En ingeniería se construye una maqueta virtual por etapas. Cada intento cambia una cosa y muestra una consecuencia. Para un avión pueden entrar en juego el ala, el aire y la orientación. Para un cohete se visualizan el intercambio de movimiento y la diferencia entre empuje y dirección, al nivel de principios físicos.
+
+La presentadora se llama **Miga**. Tiene pelo oscuro con un mechón escalonado, ojos cuadrados y un pasador turquesa de dos bloques. Dice «¡Mira esto!» ligado a la pregunta de apertura. Viste una prenda relacionada con el trabajo del día y la menciona en contexto. El personaje puede repetirse. La acción, la puesta en escena y el encuadre se diseñan por frase y se comparan con las entregas anteriores.
+
+## Operación
+
+El usuario autorizó índices académicos alternativos cuando Google Scholar esté inaccesible. El investigador debe identificar los proveedores reales y conservar el expediente antes de sintetizar la voz. El horario inicial usa Perú y dos entregas diarias, siguiendo la frecuencia anterior. Las 18:00 y las 20:30 son ventanas de publicación propuestas; la producción arranca antes. Se envía el documento al WhatsApp configurado para que el usuario publique. Son horas de prueba hasta disponer de las estadísticas de espectadores de la cuenta. [Datos agregados de Buffer](https://buffer.com/resources/best-time-to-post-on-tiktok/)
+
+Si el reintento de WhatsApp o un montaje anterior ocupa la fábrica a la hora de arranque, el turno programado espera el cerrojo y arranca cuando se libera. Los reintentos de adjuntos siguen comprobándose cada 15 minutos.
+
+El monitor guarda `WHATSAPP_RECIBO.json` en la entrega después de comprobar el identificador de mensaje, el acuse de WhatsApp y el SHA-256 del MP4. Un acuse de nivel 1 indica confirmación del servidor de WhatsApp. La lectura en el teléfono y la aceptación editorial se registran por separado.
+
+Si el proceso se interrumpe entre guardar el recibo y retirar el pendiente, el siguiente reintento coteja el recibo con el máster actual. Un recibo válido permite cerrar la entrega incluso si el bot está desconectado. Un bloqueo de control de calidad termina el turno con error. El registro `~/produccion_radar.log` identifica el turno y `!fallas` muestra la causa.
+
+## Diagnóstico inicial, antes de instalar el cronograma
+
+Implementación en curso. La nueva IP responde por SSH. El bot y cron están activos. El usuario ubuntu carecía de crontab. Google Scholar devolvió 403 desde AWS y la cuenta de producción carece de clave SerpApi.
+
+### Punto de retoma tras la petición de priorizar Google Scholar
+
+- Sincronizados en las dos copias locales y en ubuntu@3.137.158.128 los cambios iniciales de selección de serie, doble consulta, extracción de pasajes y ficha de investigación. Pasó la prueba existente del expediente académico en local y AWS. Falta validar las dos rutas de extremo a extremo.
+- Se comprobó una búsqueda real desde AWS. Google Scholar devolvió HTTP 403, SerpApi sin credencial devolvió HTTP 401 y OpenAlex sí devolvió publicaciones. La prueba del candidato de Braess llegó a revisión de evidencia y falló la exigencia de dos pasajes literales. El piloto se detuvo durante la investigación del candidato siguiente. Sin MP4 nuevo.
+- El usuario puede ejecutar en una terminal del servidor `python3 ~/TIKTOK-NEWS/tools/conectar_scholar.py --configurar`. El asistente de terminal oculta la entrada, consulta Scholar a través de SerpApi y guarda la clave en el directorio privado del usuario solo después de obtener un artículo con enlace. Para comprobar después se ejecuta el mismo comando sin el indicador de configuración. La clave se obtiene desde [la cuenta de SerpApi](https://serpapi.com/manage-api-key).
+- Próximo trabajo de vídeo: verificar filtrado de evidencia y guion, implementar y revisar presentación/vestuario de Miga y animación de maquetas en Remotion, instalar y verificar ambos turnos, probar entrega a WhatsApp y aplicar la retención. A este corte siguen las entregas anteriores en disco. La R6 continúa como último máster revisado.
+
+### Retoma del 8 de diciembre
+
+- Cron activo y habilitado en AWS. Inicia investigación a las 16:30 y 19:00 de Perú para las ventanas editoriales de 18:00 y 20:30. Revisa documentos pendientes cada 15 minutos. El bot volvió a estado listo tras cargar la actualización.
+- La composición Remotion SerieMiga interpreta las geometrías y los movimientos diseñados para cada entrega. La cara, el mechón y el pasador turquesa provienen del modelo común. Las prendas se construyen con cada maqueta. Revisada visualmente una prueba de Miga con chaleco de movilidad.
+- Investigación recuperada mediante selección de pasajes por identificador. Braess y el cohete recuperaron fuentes de OpenAlex y generaron voz. Se descartó antes de renderizar el primer guion del cohete por generalizar un límite energético. Se produjo otra locución centrada en un carrito y una pelota. Google Scholar continúa pendiente de la clave privada.
+- Tras el envío confirmado se aplica la retención. Las copias locales retiraron 186,4 y 154,0 MiB de medios y cachés. Se conservan las fuentes, las muestras para comparar planos y los proyectos ajenos. La revisión visual automática compara dos momentos de cada plano final con la frase correspondiente y verifica la portada antes de entregar.
+- Pilotos en AWS: montaje de paradoja en radar-render-miga.log y preparación de ingeniería en radar-arte-ingenieria.log, ambos en el directorio personal de ubuntu. Las ventanas propuestas deberán contrastarse con la actividad real de seguidores en TikTok Studio.
+
+### Conexión de Google Scholar restablecida
+
+A las 02:20 UTC del 8 de diciembre, la prueba del conector de producción en AWS devolvió el artículo «The braess paradox». Una búsqueda adicional para cada piloto devolvió tres publicaciones con enlaces por tema. Las búsquedas y sus resultados se añadieron a INVESTIGACION.md de ambas entregas. Las fuentes usadas antes para redactar la locución siguen identificadas por separado. La clave privada está disponible para el usuario de producción.
+
+### Relevo de cuenta
+
+El punto de entrada es ESTADO_PROYECTO.md en la raíz del repositorio. Este documento también está en ~/TIKTOK-NEWS/SERIE_EDUCATIVA.md del servidor. La conexión académica pertenece al servicio de producción. Otra cuenta con acceso autorizado al mismo repositorio y servidor puede retomar usando esos archivos, sin copiar claves al chat.
+
+La producción encontró saturación y límites de cuota en algunos modelos de Gemini. Se añadió un esquema de geometría más sencillo, reanudación del diseño de planos y validación de las escenas. Una prueba en AWS generó y validó diez grupos 3D con el esquema nuevo. Los desgloses usados para montar los dos pilotos se prepararon expresamente para las locuciones de Braess y del cohete. Comprobar siempre los recibos de entrega y aceptación al retomar.
+
+### Retomar un render de Miga interrumpido
+
+Si la carpeta todavía carece de máster, se puede repetir el montaje con su voz y desglose originales. Desde la raíz de TikTok News, sustituir `CARPETA_DEL_EPISODIO` por el nombre de la entrega.
+
+```bash
+python3 tools/ejecutar_todo.py --dir entregas/CARPETA_DEL_EPISODIO --skip-flow --no-whatsapp
+```
+
+El render conserva los planos terminados en `.render_miga/` mientras el episodio está en curso. Comprueba los fotogramas al guardar cada plano y su SHA-256 al recuperarlo. Una modificación de la escena, su duración o el motor invalida el plano correspondiente. Tras verificar y archivar el máster, el ensamblador retira esa caché y los directorios de montaje abandonados de la misma entrega. El comando deja el vídeo disponible para revisión. Si ya existe el máster, consultar primero `QC_AUDIT_REPORT.json` y `REVISION_VISUAL.json`, ya que ensamblar de nuevo abre otra versión.
+
+Para una corrección visual, la ficha `entregas/<episodio>_AJUSTES.json` indica las acciones que necesitan rediseño. El ensamblador conserva la voz y las marcas de palabra del episodio al preparar esa revisión. La nueva versión incluye la ficha de investigación. El bot ofrece los episodios de Miga cuya revisión visual recomienda conservar todos los planos.
+
+### Calidad visual de las maquetas
+
+El tiempo de render puede aumentar cuando la acción gana claridad. Cada frase necesita una causa que se vea, un cambio reconocible y una consecuencia que permanezca en campo. Una regla fija permite comparar desplazamientos. Un arco o un desplazamiento lateral sirve para descubrir profundidad o una pieza oculta. La cámara puede acercarse a un contacto cuando ese contacto explica la frase.
+
+SerieMiga admite acabados de pintura, goma, tela, madera, cerámica, metal pulido, vidrio y señales. El metal consulta la geometría de la escena para sus reflejos. El vidrio calcula la entrada y la salida del rayo y el color que hay detrás. Las otras superficies usan iluminación de estudio, sombras y, según el material, trama filtrada. La ropa y los gestos de Miga se articulan en hombros y cuello. En el desglose, `focus` identifica los objetos que tienen que caber juntos por encima de los subtítulos. Los giros de rueda, la deformación y el desplazamiento de las piezas secundarias deben tener una causa visible en el plano.
+
+Las maquetas usan uno o dos acentos vivos para distinguir las piezas que explican la frase. El motor aumenta la saturación de sus pigmentos, con menor intensidad en Miga, la madera, el vidrio y el metal. El fondo conserva los colores del desglose. Una luz lateral dibuja las sombras de contacto sobre el banco, las ruedas y las piezas. El mapa de sombras es de 2048 × 2048. Revisar en el máster que el rostro conserve detalle y que las flechas y los subtítulos sigan siendo legibles en movimiento.
+
+La revisión compara tres instantes de cada plano con su frase y examina la portada. Para física conviene mirar también el fotograma de contacto o liberación y el último en el que se escucha la consecuencia. Se conservan los másteres, las fuentes y las huellas visuales. La rotación retira copias de inspección y cachés de montaje.
+
+Antes de renderizar, el motor proyecta las piezas protagonistas en cada fotograma y lanza rayos en varios instantes para detectar si otra pieza oculta la evidencia. Puede proteger el encuadre y probar un ángulo próximo sin cambiar la acción ni la voz. Un plano nuevo debe identificar el objeto principal. El campo `proof` permite señalar una parte indispensable, por ejemplo la punta de una flecha. `visibleDuring` delimita cuándo debe verse una pieza que entra o se descubre durante la demostración.
+
+Después del montaje, `REVISION_LOCAL.json` registra encuadre, visibilidad y movimiento medido en la imagen decodificada por encima de los subtítulos. Un fallo bloquea la entrega antes de consultar la IA. Para un montaje nuevo, la auditoría editorial contrasta las imágenes con la frase. Si coinciden el MP4, su portada, el desglose y las frases, se reutiliza la revisión firmada. El bot comprueba que los dos informes correspondan al mismo máster.

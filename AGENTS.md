@@ -20,3 +20,7 @@ Consta de 3 módulos principales en `tools/`:
   - Resolución `1080x1920` a `24 fps`.
   - Sonoridad integrada en torno a `-14.8 LUFS`.
 - **Cuidado de la Sesión `~/flow-profile`:** Nunca borrar las cookies de `~/flow-profile`. Solo limpiar archivos `SingletonLock`, `SingletonCookie` y `SingletonSocket` cuando no haya instancias activas de Chrome.
+
+## Originalidad de los vídeos de TikTok Radar
+
+Diseñar cada plano desde cero para su frase. Comparar la acción, el encuadre y la estrategia visual con los demás planos del vídeo y con el historial de entregas. Un cambio de ángulo, color o vestuario sobre la misma escena cuenta como repetición. Rediseñar cualquier coincidencia antes de entregar. Al terminar, liberar la memoria de trabajo y retirar los temporales de esa ejecución. Conservar los másteres, sus fuentes y las huellas necesarias para detectar repeticiones futuras.
