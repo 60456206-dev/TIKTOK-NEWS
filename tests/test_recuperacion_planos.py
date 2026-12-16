@@ -92,11 +92,16 @@ class RecuperacionPlanosTests(unittest.TestCase):
             with patch("editorial_director._call_gemini_json", side_effect=interrupted):
                 with self.assertRaisesRegex(RuntimeError, "plano 1/2.*servicios de diseño"):
                     visual.design_scenes(meta, [], checkpoint)
-            saved = visual.read_json(checkpoint)["scenes"]
+            state = visual.read_json(checkpoint)
+            self.assertIn("servicios de diseño",state["layout_feedback"]["0"])
+            saved = state["scenes"]
             self.assertIsNone(saved[0])
             self.assertEqual(saved[1]["strategy"], "Vaciar el conducto")
-            with patch("editorial_director._call_gemini_json", return_value=scene(1)) as api:
-                completed = visual.design_scenes(meta, [], checkpoint)
+            new_history = [dict(sha256="otro",setting="Puerto",shots=[],treatment="Muelle")]
+            with patch("editorial_director._call_gemini_json", return_value=scene(1)) as api, \
+                 patch("visual_originality.strategy_conflicts",return_value=[]) as recheck:
+                completed = visual.design_scenes(meta, new_history, checkpoint)
+            recheck.assert_called_once()
             self.assertEqual(api.call_count, 1)
             self.assertEqual(completed[1], saved[1])
             self.assertEqual([s["strategy"] for s in completed], plan["strategies"])
@@ -120,7 +125,8 @@ class RecuperacionPlanosTests(unittest.TestCase):
                                 f"trim=start_frame={first}:end_frame={last+1},setpts=PTS-STARTPTS",
                                 "-c:v","libx264","-crf","0",clip], check=True)
                 return {clip:True}
-            with patch.object(miga, "FRAMES_PER_SEGMENT", 5), patch("remotion_renderer.render_remotion_batch", side_effect=render):
+            with (patch.object(miga, "FRAMES_PER_SEGMENT", 5), patch.object(miga, "FRAME_SIZE", (96,160)),
+                  patch("remotion_renderer.render_remotion_batch", side_effect=render)):
                 clip = folder / "SH01.mp4"
                 job = dict(inputProps={"durationInFrames":12})
                 with self.assertRaisesRegex(RuntimeError, "fotogramas 5–9"):

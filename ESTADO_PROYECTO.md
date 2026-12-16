@@ -1,6 +1,37 @@
 # Dónde nos quedamos
 
-Actualizado: 2026-12-08.
+Actualizado el 16 de diciembre de 2026.
+
+## TikTok Radar · Sincronización del motor
+
+Servidor verificado por su clave SSH histórica en `ubuntu@3.141.97.172`. Cron usa `~/TIKTOK-NEWS`. La carpeta `~/PRUEBA-CLI/TIKTOK_RADAR` es de desarrollo. La integración conserva los commits `7453c70` y `c6776c3` y las mejoras del 12 de diciembre. Objetivo de mezcla de −14,8 LUFS. Pasaron 185 pruebas de Python y 27 del bot en copias aisladas local y de AWS. WhatsApp conectado y recuperación de pendientes completada. Cron activo.
+
+Respaldos e inventario en `~/.local/state/tiktok-radar/despliegues/sync-20261216/`. Conservar los recursos de audio excluidos de Git, los historiales, los pedidos, las sesiones y las entregas de cada entorno. El episodio de paradojas del 12 de diciembre quedó interrumpido. Su último estado registrado indicaba ejecución, sin proceso de producción activo al revisar. No se reanudó ni se envió. Pendiente verificar el siguiente turno real.
+
+## TikTok Radar · Motor de Karlo instalado el 12 de diciembre
+
+Se evolucionó el motor existente en desarrollo y en la instalación de cron. Comparten cámara entre render y control, materiales con relieve, luz y profundidad ajustadas a la escena, gestos y articulación aproximada por energía y palabra, dirección vocal de Puck, mezcla a −14,8 LUFS y subtítulos adaptativos. Se comprueban tiempos y formato antes de firmar cada tramo. La segunda revisión reforzó los controles de encuadre, audio y recuperación.
+
+Pasaron 185 pruebas de Python y 27 del bot en copias aisladas de ambas instalaciones. El saludo real de Puck generó 25 fotogramas en Remotion a 1080 × 1920 y 24 fps, con dictamen automático de conservar. Se probó también EGL. Los montajes de calibración de Karlo y RSS de 62,63 s pasaron con proveedores y transporte simulados. Se comprobó el bloqueo de entregas sin subtítulos y de planos repetidos. Sin episodios oficializados, envíos reales ni cambios de infraestructura. Pendiente observar el siguiente episodio con proveedores reales. Manifiesto y reversión ensayada en ~/.local/state/tiktok-radar/despliegues/motor-karlo-20261212-d3S5CXFf/.
+
+## TikTok Radar · Correcciones instaladas el 12 de diciembre
+
+En este servidor, cron usa `~/TIKTOK-NEWS`. Se actualizaron 35 archivos bajo el cerrojo de producción. El código, las pruebas y la configuración cotejados coinciden con `~/PRUEBA-CLI/TIKTOK_RADAR`. Pasaron 171 pruebas de Python y 27 del bot en copias aisladas de ambas instalaciones. Comprobados en producción el rechazo de dictámenes con reservas y MP4 sin imagen, las etiquetas de cumpleaños, el estado de espera y la reconexión del bot con recuperación de pendientes completada. Cron activo y cola vacía.
+
+Los ensayos aislados de la serie de Karlo y de RSS utilizaron audio y vídeo de calibración, FFmpeg y control técnico reales, con proveedores y transporte simulados. Ambos paquetes superaron el control. Sin entregas de prueba al usuario ni cambios en el historial de producción. Pendiente observar el siguiente turno programado con proveedores y acuses reales. Respaldo y pruebas en `~/.local/state/tiktok-radar/despliegues/validacion-20261212-UXebHzhE/`. La carpeta `consolidado/` contiene el manifiesto final y la reversión verificada en una copia temporal.
+
+## TikTok Radar · Reparación del flujo y reinicio solicitado
+
+El 9 de diciembre el usuario pidió retirar los vídeos, las portadas y las huellas anteriores para partir de cero. Hay 19 másteres, 31 portadas finales y 29 huellas en cada copia inventariada. Pendientes la modalidad de retirada (archivo recuperable o borrado definitivo) y el cierre del turno de ingeniería en curso en AWS. Las referencias de estilo de Karlo pertenecen al motor.
+
+Se corrigieron la identificación de adjuntos de WhatsApp, la recuperación de diseños interrumpidos, la cola de producción, la parada del turno, la validación de noticias, los parámetros de lote y el estado sin envío. Las dos copias locales tienen los cambios. Se verificaron 141 pruebas de Python y 22 del bot tanto en local como en un entorno aislado de AWS. La activación en el servicio se realizará bajo el cerrojo de producción.
+
+
+## TikTok News · Pelton R2 y Cumpleaños
+
+[Pelton R2](entregas/2026-12-08_EDU_TURBINA_PELTON_R2/NOTICIERO_FINAL_62S.mp4) y [Cumpleaños](entregas/2026-12-08_EDU_ESPACIO_PARADOJAS_R2/NOTICIERO_FINAL_62S.mp4) terminados. El algoritmo recomienda conservar ambos con 100/100. Duran 75,29 s y 75,05 s respectivamente. Se conservan el máster original de Pelton, su cierre anterior y las fuentes de ambas entregas. Pendientes la aceptación editorial del usuario y la publicación.
+
+Motor y paquetes instalados en AWS y sincronizados en las dos copias locales. Pasaron 132 pruebas de Python y 16 del bot en la copia de trabajo y en el entorno de pruebas de AWS. Cron activo y bot listo. Reversión en `~/.local/state/tiktok-radar/despliegues/escenarios-karlo-r1oqcq44/`. Los próximos vídeos se entregan o corrigen según el dictamen del algoritmo. La revisión manual queda a petición del usuario.
 
 ## TikTok News · Turbina hidroeléctrica Pelton
 

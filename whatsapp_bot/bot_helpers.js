@@ -4,10 +4,34 @@ const path = require('path');
 const os = require('os');
 const { loadGeminiApiKey } = require('./audio_transcriber');
 
-function findSentDocument(messages, fileHash, since = 0) {
-  return messages.find(message => message?.fromMe && message.type === 'document' &&
-    message.id?.id && Number.isInteger(message.ack) && message.ack >= 1 && message.timestamp >= since &&
-    message.rawData?.filehash === fileHash);
+function deliveryReference(masterHash, coverHash) {
+  return 'Ref. Radar ' + createHash('sha256').update(masterHash + '/' + coverHash).digest('hex');
+}
+
+function hasDeliveryReference(message, reference) {
+  return /^Ref\. Radar [0-9a-f]{64}$/.test(reference || '') &&
+    String(message.body || message.rawData?.caption || '').split(/\r?\n/).includes(reference);
+}
+
+function findSentDocument(messages, fileHash, since = 0, reference = '', savedKey = '') {
+  return (messages || []).find(message => {
+    if (!message?.fromMe || message.type !== 'document' ||
+        !confirmsMessage(message.id?.id, message.ack) || !(message.timestamp >= since)) return false;
+    const hash = message.rawData?.filehash;
+    if (hash) return hash === fileHash;
+    return (Boolean(savedKey) && serializedMessageId(message.id) === savedKey) ||
+      hasDeliveryReference(message, reference);
+  });
+}
+
+function findSentCover(messages, coverFileHash, since = 0, reference = '') {
+  return (messages || []).find(message => {
+    if (!message?.fromMe || message.type !== 'image' || !message.id?.id ||
+        !Number.isInteger(message.ack) || message.ack < 0 || !(message.timestamp >= since)) return false;
+    // WhatsApp puede recomprimir el JPEG. La referencia vincula ambos archivos al mensaje.
+    return (Boolean(coverFileHash) && message.rawData?.filehash === coverFileHash) ||
+      hasDeliveryReference(message, reference);
+  });
 }
 
 function serializedMessageId(id) {
@@ -26,22 +50,27 @@ function serializedMessageId(id) {
 
 function seriesReviewApproved(meta, review, deliveryDir) {
   if (meta.setting && review.escenario_reconocible !== true) return false;
-  if (meta.presenter === 'Karlo') {
+  if (meta.serie && meta.presenter === 'Karlo') {
     if (!meta.setting?.trim() || !review.firma_editorial || review.apertura_con_accion !== true ||
         !Array.isArray(meta.shots) || !meta.shots.length || meta.shots.length !== meta.beats?.length) return false;
     if (!meta.shots.every((shot, i) => shot.id === meta.beats[i].shot_id && shot.location?.trim() &&
         (shot.reactionAt == null || review.planos?.[i]?.reaccion_posterior === true))) return false;
   }
-  if (review.firma_editorial) {
+  if (meta.serie && review.firma_editorial) {
     const local = JSON.parse(fs.readFileSync(path.join(deliveryDir, 'REVISION_LOCAL.json'), 'utf8'));
     if (local.estado !== 'conservar' || local.sha256_master !== review.sha256_master) return false;
   }
+  if (!Array.isArray(review.planos)) return false;
+  const requiresLocation = meta.revision_lugar_por_plano === true ||
+    review.planos.some(row => 'lugar_visible' in row || 'detalle_lugar' in row);
+  if (requiresLocation && !review.planos.every(row => row.lugar_visible === true &&
+      typeof row.detalle_lugar === 'string' && row.detalle_lugar.trim())) return false;
   return review.recomendacion === 'conservar' && review.portada_legible === true &&
     (!('apertura_con_accion' in review) || review.apertura_con_accion === true) &&
     (!('escenario_reconocible' in review) || review.escenario_reconocible === true) &&
     Array.isArray(review.repeticiones) && review.repeticiones.length === 0 &&
     Array.isArray(meta.beats) && meta.beats.length > 0 &&
-    Array.isArray(review.planos) && review.planos.length === meta.beats.length &&
+    review.planos.length === meta.beats.length &&
     review.planos.every((row, index) => row.visible === true && row.id === meta.beats[index].shot_id &&
       (!('reaccion_posterior' in row) || row.reaccion_posterior === true));
 }
@@ -53,13 +82,11 @@ function readApprovedDelivery(deliveryDir) {
     const metadata = path.join(deliveryDir, 'metadata.json');
     const meta = fs.existsSync(metadata) ? JSON.parse(fs.readFileSync(metadata, 'utf8')) : {};
     const visualPath = path.join(deliveryDir, 'REVISION_VISUAL.json');
-    let report = qc;
-    if (meta.serie) {
-      report = JSON.parse(fs.readFileSync(visualPath, 'utf8'));
-      if (!seriesReviewApproved(meta, report, deliveryDir)) return null;
-    } else if (fs.existsSync(visualPath) || fs.existsSync(path.join(deliveryDir, 'REVISION_LOCAL.json'))) {
-      return null;
-    }
+    const report = JSON.parse(fs.readFileSync(visualPath, 'utf8'));
+    if (!meta.serie && (report.modalidad !== 'noticia' || !report.firma_editorial)) return null;
+    if (meta.serie && (report.modalidad ?? 'serie') !== 'serie') return null;
+    const timeline = (!meta.serie && meta.beat_timeline) || meta.beats;
+    if (!seriesReviewApproved({...meta, beats: timeline}, report, deliveryDir)) return null;
     // Conservar los mismos bytes hasta el envío, aunque otro proceso sustituya el archivo.
     const cover = fs.readFileSync(path.join(deliveryDir, 'PORTADA_TIKTOK_916.jpg'));
     const coverHash = createHash('sha256').update(cover).digest('hex');
@@ -101,7 +128,7 @@ function writeReceipt(filename, record) {
   }
 }
 
-async function deliverReviewedCover({deliveryDir, targetWid, masterHash, coverHash, reuseSent, sendCover, lookup}) {
+async function deliverReviewedCover({deliveryDir, targetWid, masterHash, coverHash, reuseSent, sendCover, lookup, recentCover}) {
   const filename = path.join(deliveryDir, 'WHATSAPP_PORTADA_RECIBO.json');
   const recipientHash = createHash('sha256').update(targetWid).digest('hex');
   const record = {sha256_master:masterHash, sha256_portada:coverHash, destinatario_sha256:recipientHash};
@@ -115,11 +142,31 @@ async function deliverReviewedCover({deliveryDir, targetWid, masterHash, coverHa
     if (confirmsMessage(saved.portada_messageId, saved.portada_ack)) return saved;
     if (saved.portada_id_serializado && saved.portada_ack !== -1) {
       Object.assign(record, saved);
-      message = await lookup(record.portada_id_serializado);
+      try {
+        message = await lookup(record.portada_id_serializado);
+      } catch (err) {
+        if (typeof recentCover !== 'function') throw err;
+      }
+      if (!message && typeof recentCover === 'function') {
+        message = await recentCover(0);
+      }
     }
   }
   if (!record.portada_id_serializado || message?.ack === -1) {
-    message = await sendCover();
+    const since = Math.floor(Date.now() / 1000) - 2;
+    message = reuseSent && typeof recentCover === 'function' ? await recentCover(0) : null;
+    if (!serializedMessageId(message?.id)) message = await sendCover();
+    if ((!message?.fromMe || message.type !== 'image' || !message.id?.id || !serializedMessageId(message?.id)) &&
+        typeof recentCover === 'function') {
+      for (const delay of [0, 800, 2000, 4000]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        const recovered = await recentCover(since);
+        if (recovered && serializedMessageId(recovered.id)) {
+          message = recovered;
+          break;
+        }
+      }
+    }
     const key = serializedMessageId(message?.id);
     if (!message?.fromMe || message.type !== 'image' || !message.id?.id || !key) {
       throw new Error('WhatsApp no devolvió el identificador de la portada enviada.');
@@ -136,7 +183,19 @@ async function deliverReviewedCover({deliveryDir, targetWid, masterHash, coverHa
   for (const delay of [0, 1000, 2500, 5000]) {
     if (isConfirmed()) break;
     if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-    message = await lookup(record.portada_id_serializado);
+    let refreshed = null;
+    try {
+      refreshed = await lookup(record.portada_id_serializado);
+    } catch (err) {
+      if (typeof recentCover !== 'function') throw err;
+    }
+    if ((!refreshed || !confirmsMessage(refreshed.id?.id, refreshed.ack)) && typeof recentCover === 'function') {
+      const fromChat = await recentCover(0);
+      if (fromChat && (!record.portada_messageId || fromChat.id?.id === record.portada_messageId)) {
+        refreshed = fromChat;
+      }
+    }
+    if (refreshed) message = refreshed;
   }
   if (!isConfirmed()) throw new Error('WhatsApp aún no confirma la portada enviada.');
   if (record.portada_ack !== message.ack) {
@@ -264,59 +323,22 @@ function authorizeMessage({ msg, senderWid, ownerWid, botWid, botLid = null, bod
     return { allowed: true, isSelfChat: true, bindOwner: false, reason: 'self_chat' };
   }
 
-  const trimmed = String(body || '').trim();
-  const pinMatch = /^!(vincular|admin)(?:\s+(\S+))?/i.exec(trimmed);
+  const bindCommand = /^!(?:vincular|admin)(?:\s+(\S+))?$/i.exec(String(body).trim());
   const configuredPin = (env.WA_ADMIN_PIN || '').trim();
-  const configuredOwnerPhone = normalizePhone(env.WHATSAPP_OWNER_PHONE || '');
-  const senderPhone = normalizePhone(senderWid);
+  const configuredPhone = normalizePhone(env.WHATSAPP_OWNER_PHONE);
+  const decision = (allowed, bindOwner, reason) => ({allowed, isSelfChat: false, bindOwner, reason});
+  if (senderWid === ownerWid) return decision(true, false, 'owner_match');
 
-  if (pinMatch) {
-    const providedPin = (pinMatch[2] || '').trim();
-    if (configuredPin) {
-      if (providedPin && providedPin === configuredPin) {
-        return { allowed: true, isSelfChat: false, bindOwner: true, reason: 'pin_bind' };
-      }
-      return { allowed: false, isSelfChat: false, bindOwner: false, reason: 'invalid_pin' };
-    }
-    // Sin WA_ADMIN_PIN configurado: solo permitir si aún no hay dueño válido o si ya es el dueño
-    const ownerIsSelfBot = Boolean(ownerWid && botWid && normalizePhone(ownerWid) === normalizePhone(botWid));
-    if (!ownerWid || ownerIsSelfBot) {
-      if (configuredOwnerPhone && senderPhone !== configuredOwnerPhone) {
-        return { allowed: false, isSelfChat: false, bindOwner: false, reason: 'owner_phone_mismatch' };
-      }
-      return { allowed: true, isSelfChat: false, bindOwner: true, reason: 'initial_bind' };
-    }
-    const alreadyOwner =
-      senderWid === ownerWid ||
-      (Boolean(normalizePhone(ownerWid)) && senderPhone === normalizePhone(ownerWid));
-    return alreadyOwner
-      ? { allowed: true, isSelfChat: false, bindOwner: false, reason: 'owner_match' }
-      : { allowed: false, isSelfChat: false, bindOwner: false, reason: 'owner_already_bound' };
+  // Un LID identifica una cuenta y no acredita un número de teléfono.
+  if (configuredPhone && (!senderWid.endsWith('@c.us') || normalizePhone(senderWid) !== configuredPhone)) {
+    return decision(false, false, 'owner_phone_mismatch');
   }
-
-  if (configuredOwnerPhone) {
-    const matchesConfigured = Boolean(senderPhone && senderPhone === configuredOwnerPhone);
-    if (!matchesConfigured && senderWid !== ownerWid) {
-      return { allowed: false, isSelfChat: false, bindOwner: false, reason: 'unauthorized_sender' };
-    }
-    if (matchesConfigured && (!ownerWid || ownerWid !== senderWid)) {
-      return { allowed: true, isSelfChat: false, bindOwner: true, reason: 'configured_owner_bind' };
-    }
-    return { allowed: true, isSelfChat: false, bindOwner: false, reason: 'configured_owner_match' };
+  if (configuredPin) {
+    if (!bindCommand || bindCommand[1] !== configuredPin) return decision(false, false, 'invalid_pin');
+    return decision(true, true, 'pin_bind');
   }
-
-  const ownerIsSelfBot = Boolean(ownerWid && botWid && normalizePhone(ownerWid) === normalizePhone(botWid));
-  if (!ownerWid || ownerIsSelfBot) {
-    return { allowed: true, isSelfChat: false, bindOwner: true, reason: 'first_owner_bind' };
-  }
-
-  const ownerPhone = normalizePhone(ownerWid);
-  const matchesOwner = senderWid === ownerWid || (Boolean(ownerPhone) && senderPhone === ownerPhone);
-  if (!matchesOwner) {
-    return { allowed: false, isSelfChat: false, bindOwner: false, reason: 'unauthorized_sender' };
-  }
-
-  return { allowed: true, isSelfChat: false, bindOwner: false, reason: 'owner_match' };
+  if (configuredPhone) return decision(true, true, 'configured_owner_bind');
+  return decision(false, false, 'unauthorized_sender');
 }
 
 /**
@@ -335,13 +357,19 @@ function parseGenerateCommand(rawText, options = {}) {
     raw.match(/^(?:!generar\s+)?(?:tema|pregunta|curiosidad)\s*[:=-]\s*(.+)$/i) ||
     raw.match(/^(?:!generar|genera(?:r|me)?|haz(?:me)?|produce|crea)\s+(?:un\s+)?(?:nuevo\s+)?(?:video|vídeo|corto|episodio)\s+(?:sobre|de|acerca\s+de|explicando)\s+(.+)$/i);
 
-  const chosenTopic = explicitTopic || (topicMatch && topicMatch[1] ? topicMatch[1].trim() : '');
+  const countMatch = lower.match(/(?:!generar\s+|\b)(\d+)\s*(?:v[ií]deos?|noticias?|temas?)\b/) ||
+    lower.match(/^!generar\s+(\d+)\b/);
+  const requested = Number(countMatch?.[1] ?? options.count ?? 1);
+  const count = Number.isInteger(requested) && requested >= 1 && requested <= 10 ? requested : 1;
+  const batchTopic = raw.match(/^(?:!generar|genera|haz|produce|crea)\s+\d+\s+v[ií]deos?\s+(?:sobre|acerca de|de)\s+(.+)$/i);
+  const chosenTopic = explicitTopic || topicMatch?.[1]?.trim() || batchTopic?.[1]?.trim() || '';
   if (chosenTopic) {
     const cleanTopic = chosenTopic.slice(0, 240);
     if (options.pillar && /^E[1-4]$/i.test(String(options.pillar).trim())) {
       args.push('--genre', String(options.pillar).trim().toUpperCase());
     }
     args.push('--topic', cleanTopic);
+    if (count > 1) args.push('--count', String(count));
     if (explicitNotes) {
       args.push('--editorial-notes', explicitNotes.slice(0, 420));
     }
@@ -350,15 +378,8 @@ function parseGenerateCommand(rawText, options = {}) {
       modeText: explicitNotes
         ? `Tema a medida Edutainment 3D ("${cleanTopic}" · enfoque: ${explicitNotes.slice(0, 90)})`
         : `Tema manual Edutainment 3D ("${cleanTopic}")`,
-      count: 1,
+      count,
     };
-  }
-
-  const countMatch = lower.match(/(\d+)\s*(?:videos?|vídeos?|noticias?|temas?)/) || lower.match(/!generar\s+(\d+)/);
-  let count = 1;
-  if (countMatch) {
-    const parsed = parseInt(countMatch[1], 10);
-    if (parsed >= 1 && parsed <= 10) count = parsed;
   }
 
   if (/\b(todos|all|los\s+4|cuatro\s+pilares)\b/.test(lower)) {
@@ -419,10 +440,32 @@ function normalizeLooseSpanish(text) {
     .trim();
 }
 
-/**
- * Clasificador determinista tolerante a errores de tipeo en móvil y blindado contra falsos
- * positivos por subcadena (ej. "ultimo video" dentro de una petición de nueva versión).
- */
+const SPANISH_SMALL_COUNTS = {
+  un: 1, uno: 1, una: 1,
+  dos: 2, ambos: 2,
+  tres: 3,
+  cuatro: 4,
+  cinco: 5,
+};
+
+function extractRequestedVideoCount(normText) {
+  const norm = normalizeLooseSpanish(normText);
+  const cmdNum = norm.match(/^!(?:video|mp4)s?\s+(\d+)\b/);
+  if (cmdNum) {
+    return Math.min(5, Math.max(1, parseInt(cmdNum[1], 10) || 1));
+  }
+  const digitMatch = norm.match(/\b(?:los\s+|las\s+)?(\d+)\s+(?:ultimos?\s+)?(?:videos?|mp4|masters?|entregas?)\b/) ||
+    norm.match(/\b(?:ultimos?)\s+(\d+)\s*(?:videos?|mp4|masters?)?\b/);
+  if (digitMatch) {
+    return Math.min(5, Math.max(1, parseInt(digitMatch[1], 10) || 1));
+  }
+  const wordMatch = norm.match(/\b(?:los\s+)?(dos|ambos|tres|cuatro|cinco)\s+(?:ultimos?\s+)?(?:videos?|mp4|masters?|entregas?)?\b/) ||
+    norm.match(/\b(?:ultimos?)\s+(dos|tres|cuatro|cinco)\b/);
+  if (wordMatch && SPANISH_SMALL_COUNTS[wordMatch[1]]) {
+    return SPANISH_SMALL_COUNTS[wordMatch[1]];
+  }
+  return 1;
+}
 function classifyWhatsAppIntent(rawText) {
   const raw = String(rawText || '').trim();
   const norm = normalizeLooseSpanish(raw);
@@ -446,18 +489,30 @@ function classifyWhatsAppIntent(rawText) {
   if (/^!(?:condicion|proyecto|avance|progreso)\b/.test(norm) || norm === 'condicion' || norm === 'proyecto') {
     return { intent: 'project_condition' };
   }
-  if (/^!(?:video|mp4)\b/.test(norm) || norm === 'video') {
-    return { intent: 'send_video' };
+  if (/^!(?:video|mp4)s?\b/.test(norm) || norm === 'video') {
+    return { intent: 'send_video', count: extractRequestedVideoCount(norm) };
   }
   if (norm.startsWith('!generar')) {
     return { intent: 'generate', command: parseGenerateCommand(raw) };
   }
 
+  // Detectar si pide reenviar vídeos YA generados (ej. "mandem los dos ultimos video genrafos", "pero el video?")
+  const asksToSendExistingVideo =
+    /\b(?:enviar|enviame|mand\w*|pasam\w*|dam\w*|reenvi\w*)\b.*\b(?:ultimos?\s+)?(?:videos?|mp4|masters?)\b/.test(norm) &&
+    !/\b(?:sobre|acerca\s+de|explicando|nuev[oa]\s+versi\w*|complementari\w*|mas\s+plano\w*|otro\s+video|hacer|haz)\b/.test(norm);
+
   // Detectar si el mensaje pide CREAR / MODIFICAR / AGREGAR PLANOS / NUEVA VERSIÓN (bloquea secuestro de !video)
+  // Nota: ignorar participios pasados ("generados"/"genrafos"/"mandado a generar") cuando solo consulta avance o pide envío
+  const normWithoutPastParticiple = norm
+    .replace(/\b(?:mandad[oa]s?\s+a\s+)?(?:generad[oa]s?|genrad[oa]s?|genraf[oa]s?|gnerad[oa]s?)\b/g, 'ya_hechos')
+    .replace(/\b(?:se\s+(?:sigue|sguligue|siguen)|sigue)\s+(?:generand\w*|renderizand\w*)\b/g, 'en_progreso');
+
   const hasCreationOrRevisionCue =
-    /\b(?:gener\w*|genr\w*|gner\w*|produc\w*|saca(?:r|te|me)?|lanza(?:r|te)?|armar|arma(?:te)?)\b/.test(norm) ||
-    /\b(?:haz(?:me|te)?|hacer|haga(?:s|n)?|crea(?:r|me)?)\b.*\b(?:otro|video|version|plano|episodio|corto)\b/.test(norm) ||
-    /\b(?:nuev[oa]\s+versi\w*|complementari\w*|mas\s+plano\w*|segrega\w*\s+mas|agrega\w*\s+mas|falta\s+contexto|poco\s+contexto|dile\s+al\s+mot(?:or|ro))\b/.test(norm);
+    !asksToSendExistingVideo && (
+      /\b(?:gener\w*|genr\w*|gner\w*|produc\w*|saca(?:r|te|me)?|lanza(?:r|te)?|armar|arma(?:te)?)\b/.test(normWithoutPastParticiple) ||
+      /\b(?:haz(?:me|te)?|hacer|haga(?:s|n)?|crea(?:r|me)?)\b.*\b(?:otro|video|version|plano|episodio|corto)\b/.test(normWithoutPastParticiple) ||
+      /\b(?:nuev[oa]\s+versi\w*|complementari\w*|mas\s+plano\w*|segrega\w*\s+mas|agrega\w*\s+mas|falta\s+contexto|poco\s+contexto|dile\s+al\s+mot(?:or|ro))\b/.test(normWithoutPastParticiple)
+    );
 
   // Evitar que "generame un chiste" dispare producción de vídeo
   const isJokeOrPureText = /\b(?:chiste|broma|poema|adivinanza)\b/.test(norm);
@@ -471,42 +526,51 @@ function classifyWhatsAppIntent(rawText) {
     return { intent: 'stop' };
   }
 
-  // 3. Progreso / cuánto falta / condición en lenguaje natural ("cuantonfalta para que termine", "como va el proyecto")
-  if (
-    raw.length <= 130 &&
-    !hasCreationOrRevisionCue &&
-    (/\b(?:cuanto\s*n?\s*falta|cuantonfalta|como\s+va(?:\s+el\s+(?:video|render|proyecto))?|estado\s+del\s+proyecto|ya\s+(?:termino|acabo|salio|esta\s+listo)|reporta\s+la\s+condi\w*|rrppsrta\s+la\s+condi\w*)\b/.test(norm))
-  ) {
-    if (/\b(?:dame|mandame|pasame|enviame)\s+el\s+video\b/.test(norm)) {
-      return { intent: 'send_video' };
+  // 3. Progreso / porcentaje / cuánto tiempo falta / si sigue generando en lenguaje natural con typos
+  const asksProgressOrEta =
+    /\b(?:cuant[oa]s?|cubt[oa]s?|cuan\w*)\s*(?:tiempo\s+)?n?\s*falta\b/.test(norm) ||
+    /\b(?:cuantonfalta|porcentaje|porcentaj\w*|avanze|avance|progreso)\b/.test(norm) ||
+    /\b(?:como\s+va(?:\s+el\s+(?:video|render|proyecto|motor))?|estado\s+del\s+(?:proyecto|video|render))\b/.test(norm) ||
+    /\b(?:en_progreso|sigue\s+renderiz\w*|falta\s+para\s+que\s+t[er]{1,2}m[ri]{1,2}n\w*|ya\s+(?:termino|acabo|salio|esta\s+listo)|reporta\s+la\s+condi\w*|rrppsrta\s+la\s+condi\w*)\b/.test(normWithoutPastParticiple);
+
+  if (raw.length <= 180 && !hasCreationOrRevisionCue && asksProgressOrEta) {
+    if (asksToSendExistingVideo) {
+      return { intent: 'send_video', count: extractRequestedVideoCount(norm) };
     }
     return { intent: 'project_condition' };
   }
 
-  // 4. Estado físico del servidor AWS
-  if (raw.length <= 90 && !hasCreationOrRevisionCue && /\b(?:estado\s+del\s+servidor|cuanta\s+ram|espacio\s+en\s+disco|uso\s+de\s+cpu)\b/.test(norm)) {
+  // 4. Estado físico del servidor AWS (NUNCA si pregunta por avance/porcentaje/render o se queja de esa respuesta)
+  if (
+    raw.length <= 90 &&
+    !hasCreationOrRevisionCue &&
+    !asksProgressOrEta &&
+    !/\b(?:unico\s+que\s+me\s+contestas|no\s+me\s+contestes)\b/.test(norm) &&
+    /\b(?:estado\s+del\s+servidor|cuanta\s+ram|espacio\s+en\s+disco|uso\s+de\s+cpu)\b/.test(norm)
+  ) {
     return { intent: 'server_status' };
   }
 
-  // 5. Reporte de fallas ("hubo fallas", "reporte de fallas", "que errores dio")
+  // 5. Reporte de fallas ("hubo fallas", "reporte de fallas", "que errores dio", "por que esos errores")
   if (
-    raw.length <= 110 &&
+    raw.length <= 130 &&
     !hasCreationOrRevisionCue &&
-    /\b(?:reporte\s+de\s+fallas|hubo\s+fallas|que\s+errores\s+hubo|ver\s+errores)\b/.test(norm)
+    /\b(?:reporte\s+de\s+fallas|hubo\s+fallas|que\s+errores\s+hubo|ver\s+errores|por\s+que\s+eso+s+\s+err\w*|que\s+fallo)\b/.test(norm)
   ) {
     return { intent: 'failure_report' };
   }
 
-  // 6. Envío del último vídeo YA generado (solo si pide enviarlo/pasarlo y NO crear una versión nueva)
+  // 6. Envío de 1 o varios vídeos YA generados (incluye "mandem los dos ultimos video genrafos", "pero el video?")
   if (
     !hasCreationOrRevisionCue &&
-    raw.length <= 140 &&
+    raw.length <= 150 &&
     (
       norm === 'ultimo video' ||
-      /\b(?:enviar|enviame|mandame|pasame|dame|reenviame)\s+(?:el\s+)?(?:ultimo\s+)?(?:video|mp4|master)\b/.test(norm)
+      asksToSendExistingVideo ||
+      /pero\s+(?:y\s+)?el\s+(?:video|mp4)\??$/.test(norm)
     )
   ) {
-    return { intent: 'send_video' };
+    return { intent: 'send_video', count: extractRequestedVideoCount(norm) };
   }
 
   // 7. Pedido directo de "otro vídeo" automático con tolerancia a typos ("anda genrabdo otro mano", "okey anda genrando otro mientras subo ese")
@@ -565,21 +629,30 @@ async function resolveNaturalIntentWithGemini(rawText, historyContext = '', work
     return null;
   }
 
+  const liveStatusBlock = options.liveStatusSummary
+    ? `\nTelemetría en vivo del motor en este instante:\n${options.liveStatusSummary}\n`
+    : '';
+
   const prompt = [
     'Eres el enrutador autónomo de TikTok Radar 3D en WhatsApp (Perú).',
-    'El usuario escribe rápido desde el celular (puede tener errores ortográficos como "genrabdo", "olanode", "motro", "compleementaria").',
+    'El usuario escribe rápido desde el celular (puede tener errores ortográficos como "genrabdo", "genrafos", "cubto", "sguligue", "avanze", "motro").',
     'Clasifica su mensaje en JSON estricto con estas claves:',
     '{',
     '  "intent": "generate_auto" | "generate_topic" | "send_video" | "project_condition" | "failure_report" | "server_status" | "stop" | "chat",',
-    '  "topic": "Si intent es generate_topic, redacta en español claro la pregunta educativa central a investigar (ej: ¿Dónde quedaba Pompeya en Europa y cómo ocurrió paso a paso su destrucción?). Vacío en otros casos.",',
-    '  "editorial_notes": "Si el usuario pidió detalles específicos (ubicación geográfica, continente, más contexto, cómo pasó, enfoque complementario), resúmelos aquí en 1-2 oraciones claras. Vacío si no aplica.",',
-    '  "pillar": "AUTO" | "E1" | "E2" | "E3" | "E4" (E1=cuerpo humano/biología/salud, E2=historia/arqueología/Pompeya/sucesos históricos, E3=ingeniería paso a paso, cómo funciona una máquina, cohetes y aviones; E4=una paradoja científica por episodio; usa AUTO para un nuevo vídeo sin tema y conserva el tema concreto solicitado),',
-    '  "direct_reply": "Si intent es chat (saludo, broma, chiste, duda general que NO requiere tocar código del servidor), responde aquí de forma breve, cálida y natural en español peruano. Si requiere inspeccionar código profundo del servidor deja vacío."',
+    '  "count": 1,',
+    '  "topic": "Si intent es generate_topic, redacta en español claro la pregunta educativa central a investigar. Vacío en otros casos.",',
+    '  "editorial_notes": "Si el usuario pidió detalles específicos, resúmelos aquí en 1-2 oraciones claras. Vacío si no aplica.",',
+    '  "pillar": "AUTO" | "E1" | "E2" | "E3" | "E4",',
+    '  "direct_reply": "Si intent es chat (saludo, broma, duda conversacional o aclaración rápida), responde aquí SIEMPRE de forma breve, útil y natural en español peruano usando la telemetría en vivo si aplica. Solo deja vacío si pide auditar código fuente profundo del servidor."',
     '}',
     'REGLAS CLAVE:',
+    '- CUALQUIER pregunta sobre si un vídeo se sigue generando, cuánto tiempo falta para terminar de renderizar, porcentaje de avance o cómo va la producción DEBE ser "project_condition" (PROHIBIDO usar "server_status" para eso; "server_status" es SOLO cuando pide RAM, CPU, disco o uptime de Linux).',
+    '- Si pide que le mandes/envíes los últimos N vídeos ya generados (ej. "mándame los dos últimos videos"), usa "send_video" y pon "count": N (entre 1 y 5).',
+    '- Si pregunta qué errores hubo o por qué falló algo, usa "failure_report".',
     '- Si el usuario menciona "el último video" para criticarlo o pedir que el motor haga una nueva versión complementaria o agregue más contexto/planos, el intent DEBE ser "generate_topic" (NUNCA "send_video").',
     '- Si pide "anda generando otro", "saca otro video", "haz otro mientras subo este" sin tema específico, usa "generate_auto".',
-    '- Si pide un chiste o conversa normal, usa "chat" y llena "direct_reply".',
+    '- Si usa "chat", llena SIEMPRE "direct_reply" para responder al instante sin dejar al usuario esperando.',
+    liveStatusBlock,
     historyContext ? `\nHistorial reciente:\n${historyContext}` : '',
     `\nMensaje actual del usuario: ${JSON.stringify(String(rawText || '').slice(0, 1200))}`,
   ]
@@ -614,8 +687,11 @@ async function resolveNaturalIntentWithGemini(rawText, historyContext = '', work
       if (!rawJson) continue;
       const parsed = JSON.parse(rawJson);
       if (parsed && typeof parsed.intent === 'string') {
+        const rawCount = Number(parsed.count);
+        const safeCount = Number.isFinite(rawCount) && rawCount >= 1 ? Math.min(5, Math.round(rawCount)) : 1;
         return {
           intent: parsed.intent,
+          count: safeCount,
           topic: String(parsed.topic || '').trim(),
           editorialNotes: String(parsed.editorial_notes || '').trim(),
           pillar: String(parsed.pillar || 'AUTO').trim().toUpperCase(),
@@ -689,8 +765,94 @@ function buildAgyWhatsAppPrompt(cleanBody, historyContext = '') {
   );
 }
 
+async function getOwnerChat(client, owner, Chat) {
+  if (!isDirectUserChat(owner)) throw new Error('El titular necesita un chat directo.');
+  let chat;
+  try {
+    chat = await client.getChatById(owner);
+  } catch (error) {
+    // La ficha completa incluye el contenido del último mensaje. Para recuperar
+    // el lote basta la misma consulta sin serialización que utiliza Chat.fetchMessages.
+    if (!client.pupPage) throw error;
+    const row = await client.pupPage.evaluate(async id => {
+      const raw = await window.WWebJS.getChat(id, {getAsModel:false});
+      if (!raw || raw.id?._serialized !== id || raw.groupMetadata) return null;
+      return {unreadCount:raw.unreadCount, frontier:raw.lastReceivedKey?._serialized};
+    }, owner);
+    if (row && Number.isInteger(row.unreadCount)) {
+      chat = new Chat(client, {id:{_serialized:owner}, isGroup:false, unreadCount:row.unreadCount});
+      if (row.frontier) chat.lastMessage = {id:{_serialized:row.frontier}};
+    }
+  }
+  if (!chat || chat.id?._serialized !== owner || chat.isGroup || chat.isChannel) {
+    throw new Error('No se encontró el chat del titular registrado.');
+  }
+  return chat;
+}
+
+async function recoverUnread(chat, processMessage) {
+  const count = chat.unreadCount;
+  if (!(count > 0) || chat.isGroup || chat.isChannel || !isDirectUserChat(chat.id?._serialized)) return;
+  const frontier = serializedMessageId(chat.lastMessage?.id);
+  let limit = count;
+  let previousSize = -1;
+  let messages;
+  while (true) {
+    const fetched = await chat.fetchMessages({limit});
+    const end = frontier ? fetched.findIndex(msg => serializedMessageId(msg.id) === frontier) : fetched.length - 1;
+    messages = fetched.slice(0, end + 1).filter(msg => !msg.fromMe);
+    if (messages.length >= count) break;
+    if (fetched.length < limit || fetched.length === previousSize) {
+      throw new Error('No se recuperó la frontera de mensajes pendientes del chat.');
+    }
+    previousSize = fetched.length;
+    limit *= 2;
+  }
+  for (const msg of messages.slice(-count)) await processMessage(msg);
+  // sendSeen marca todo el chat. Un mensaje recibido durante el lote debe seguir pendiente.
+  const [latest] = await chat.fetchMessages({limit: 1, fromMe: false});
+  if (latest && serializedMessageId(latest.id) === serializedMessageId(messages.at(-1).id)) {
+    await chat.sendSeen();
+  }
+}
+
+function getFailureReport(statusFile, logFile) {
+  const status = readReceipt(statusFile);
+  let log = '';
+  let logDate = '';
+  try {
+    log = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).at(-1) || '';
+    logDate = fs.statSync(logFile).mtime.toISOString();
+  } catch {}
+  const states = {idle: 'En espera', running: 'Turno en curso', completed: 'Turno completado', deferred: 'Diseño en espera de reintento', cancelled: 'Cancelado por el usuario',
+    blocked_qc: 'Bloqueado por calidad', failed: 'Fallo de producción'};
+  const lines = ['*Último estado de producción registrado*'];
+  if (states[status?.state]) {
+    let date = status.updated_at || (status.state === 'completed' ? status.completed_at : status.failed_at) || status.started_at;
+    if (!date) {
+      try { date = fs.statSync(statusFile).mtime.toISOString(); } catch {}
+    }
+    lines.push(states[status.state] + ' · ' + (date || 'fecha desconocida'));
+    if (status.delivery_dir) lines.push('Entrega · ' + path.basename(status.delivery_dir));
+    if (status.phase) lines.push(status.phase);
+    if (status.last_error && ['blocked_qc', 'failed', 'cancelled'].includes(status.state)) lines.push(status.last_error);
+    if (status.maintenance_warning) lines.push('Mantenimiento · ' + status.maintenance_warning);
+    lines.push('Fuentes · estado del turno' + (log ? ' y registro de producción' : ''));
+  } else {
+    lines.push('Estado desconocido');
+    if (log) lines.push('Última línea del registro (' + logDate + ') · ' + log.slice(-200));
+    else lines.push('Sin datos legibles del turno ni del registro.');
+  }
+  return lines.join('\n');
+}
+
 module.exports = {
+  getOwnerChat,
+  recoverUnread,
+  getFailureReport,
+  deliveryReference,
   findSentDocument,
+  findSentCover,
   serializedMessageId,
   hasApprovedVisualReview,
   readApprovedDelivery,
@@ -706,6 +868,7 @@ module.exports = {
   resolveChromePath,
   normalizePhone,
   normalizeLooseSpanish,
+  extractRequestedVideoCount,
   isDirectUserChat,
   isSelfChatMessage,
   authorizeMessage,

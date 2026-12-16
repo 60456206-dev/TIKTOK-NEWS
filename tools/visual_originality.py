@@ -127,9 +127,15 @@ def load_history(root):
     directory.mkdir(exist_ok=True)
     archived = {}
     for path in directory.glob("*.json"):
-        entry = read_json(path)
-        if not entry.get("episode", "").startswith("."):
+        try:
+            entry = read_json(path)
+            if entry["episode"].startswith("."):
+                continue
+            if entry["sha256"] != path.stem or not isinstance(entry["shots"], list):
+                raise ValueError("identidad o planos inválidos")
             archived[path.stem] = entry
+        except (OSError, ValueError, AttributeError, KeyError, TypeError) as error:
+            raise ValueError(f"Huella visual ilegible en {path}: {error}") from error
     for video in sorted((root / "entregas").glob("*/" + MASTER)):
         if video.parent.name.startswith("."):
             continue
@@ -148,6 +154,7 @@ def load_history(root):
             else []
         )
         scenes = read_json(path / PLAN) if (path / PLAN).exists() else None
+        print(f"[ARCHIVO] Reconstruyendo la huella ausente de {path.name}.", flush=True)
         entry = record(video, meta, words, scenes)
         archive(root, entry)
         archived[sha] = entry
@@ -176,6 +183,13 @@ def check_strategies(scenes, history):
         meshes.add(geometry)
 
 
+class RepeatedShot(ValueError):
+    def __init__(self, index, reference):
+        self.index = index
+        self.reference = reference
+        super().__init__(f"Plano {index + 1}: composición visual demasiado próxima a {reference}")
+
+
 def check_pictures(entry, history):
     def features(s):
         a = (
@@ -186,7 +200,7 @@ def check_pictures(entry, history):
         a -= a.mean(axis=1, keepdims=True)
         return a / np.maximum(np.linalg.norm(a, axis=1, keepdims=True), 1)
 
-    previous = [(e["episode"], features(s)) for e in history for s in e["shots"]]
+    previous = [(f"{e['episode']} SH{n:02d}", features(s)) for e in history for n, s in enumerate(e["shots"], 1)]
     for i, shot in enumerate(entry["shots"]):
         images = features(shot)
         idx = np.rint(
@@ -195,9 +209,7 @@ def check_pictures(entry, history):
         for label, other in previous:
             similarity = (images[idx] @ other.T).max(axis=1)
             if (similarity > 0.985).sum() >= 3:
-                raise ValueError(
-                    f"Plano {i + 1}: composición visual demasiado próxima a {label}"
-                )
+                raise RepeatedShot(i, label)
         previous.append((f"plano {i + 1} de esta entrega", images))
 
 
@@ -223,7 +235,8 @@ def validate_scene(scene):
         if not isinstance(keys, list) or len(keys) > 32:
             raise ValueError("Curva de movimiento inválida")
         for key in keys:
-            if not isinstance(key, dict) or not last < key.get("t", 0) <= 1:
+            if (not isinstance(key, dict) or type(key.get("t")) not in (int,float)
+                    or not last < key["t"] <= 1):
                 raise ValueError("Fotogramas clave fuera de orden")
             last = key["t"]
             for k in set(key) - {"t"}:
@@ -242,6 +255,20 @@ def validate_scene(scene):
         raise ValueError("Falta describir la acción del plano")
     if len(scene.get("sky", [])) != 2 or not all(map(pigment, scene["sky"])):
         raise ValueError("Falta paleta de fondo")
+    if "lighting" in scene:
+        light = scene["lighting"]
+        if (not isinstance(light, dict) or not all(pigment(light.get(k)) for k in ("key","fill","rim"))
+                or type(light.get("exposure")) not in (int,float) or not .7 <= light["exposure"] <= 1.25):
+            raise ValueError("La iluminación requiere tres colores y una exposición entre 0.7 y 1.25.")
+    if "reactionAt" in scene:
+        cue = scene["reactionAt"]
+        if type(cue) not in (int,float) or not .05 <= cue <= .85:
+            raise ValueError("Instante de reacción de Karlo inválido")
+    if "sound" in scene:
+        sound = scene["sound"]
+        if (not isinstance(sound,dict) or sound.get("cue") not in ("paper","click","highlighter")
+                or type(sound.get("at")) not in (int,float) or not 0 <= sound["at"] <= 1):
+            raise ValueError("Acento de sonido inválido")
     cam = scene["camera"]
     if (
         not vector(cam["pos"])
@@ -265,8 +292,15 @@ def validate_scene(scene):
         if not isinstance(nodes, list) or depth > 8:
             raise ValueError("Árbol de escena inválido")
         for n in nodes:
+            if not isinstance(n, dict) or n.get("curve","smooth") not in ("smooth","linear","fall"):
+                raise ValueError("Pieza o trayectoria de movimiento inválida")
             if n.get("material", "paint") not in MATERIALS or not isinstance(n.get("focus", False), bool):
                 raise ValueError("Material o sujeto de encuadre inválido")
+            if "speech" in n:
+                sizes = n["speech"]
+                if (n.get("facial") != "mouth" or not isinstance(sizes,list) or not sizes
+                        or any(not vector(v) or min(v) <= 0 or max(v) > .2 for v in sizes)):
+                    raise ValueError("Curva facial inválida")
             if "proof" in n and (not isinstance(n["proof"],str) or not n["proof"].strip()):
                 raise ValueError("La evidencia del plano necesita un nombre")
             if "visibleDuring" in n:
@@ -278,6 +312,10 @@ def validate_scene(scene):
             if count > 220:
                 raise ValueError("Demasiados objetos por plano")
             transforms(n, ("pos", "rot", "size"))
+            if n.get("curve") == "fall":
+                path = [k["pos"] for k in n.get("keys",[]) if "pos" in k]
+                if len(path) != 1 or "pos" not in n or path[0][1] >= n["pos"][1]:
+                    raise ValueError("La caída necesita una única posición final bajo la inicial.")
             animated = animated or bool(n.get("keys"))
             if "shape" in n and (
                 n["shape"] not in ("box", "sphere", "torus", "cone", "cylinder")
@@ -347,6 +385,7 @@ def strategy_conflicts(names, history, treatment="", setting="", locations=()):
 
 def design_scenes(meta, history, checkpoint=None, frame_counts=None):
     from editorial_director import _call_gemini_json
+    from reintento_diseno import SceneDesignError
 
     lines = [b["text"] for b in meta["beats"]]
     past = sorted({s["strategy"] for e in history for s in e["shots"] if s["strategy"]})
@@ -374,10 +413,17 @@ def design_scenes(meta, history, checkpoint=None, frame_counts=None):
                    "reacción corporal de Karlo. Conserva un objeto del entorno como referencia entre vistas. "
                    "Diseña la acción para este episodio con personajes y escenarios propios. Escoge este "
                    "recurso solo cuando aporte más que mostrar directamente el experimento.")
-    signature = hashlib.sha256(json.dumps(["escenarios-v1", lines, meta.get("observaciones_visuales"), sorted((e.get("sha256",""),e.get("setting","")) for e in history)],
-                                          ensure_ascii=False).encode()).hexdigest()
+    def signature_of(parts):
+        return hashlib.sha256(json.dumps(parts,ensure_ascii=False).encode()).hexdigest()
+    archive_entries = sorted((e.get("sha256",""),e.get("setting","")) for e in history)
+    archive_signature = signature_of(archive_entries)
+    notes = meta.get("observaciones_visuales")
+    signature = signature_of(["escenarios-v2",meta.get("title"),lines,notes,meta.get("serie"),
+                              meta.get("presenter"),meta.get("npc_suit")])
     saved = read_json(checkpoint) if checkpoint and checkpoint.exists() else {}
-    if saved.get("signature") != signature:
+    if saved.get("signature") == signature_of(["escenarios-v1",lines,notes,archive_entries]):
+        saved.update(signature=signature,archive_signature=archive_signature)
+    elif saved.get("signature") != signature:
         saved = {}
     list_per_shot = {"type":"ARRAY","items":{"type":"STRING"},"minItems":len(lines),"maxItems":len(lines)}
     schema = {"type":"OBJECT","properties":{"treatment":{"type":"STRING"},"setting":{"type":"STRING"},
@@ -400,17 +446,19 @@ def design_scenes(meta, history, checkpoint=None, frame_counts=None):
             print(f"[ARTE] Desglose incompleto; esperados {len(lines)}, recibidos {len(names) if isinstance(names,list) else 0}.", flush=True)
             prompt += f" Especifica el escenario físico en setting. locations y strategies deben tener {len(lines)} cadenas cada una."
             continue
-        conflicts = [] if result is saved else strategy_conflicts(names, history, treatment, setting, locations)
+        previously_checked = result is saved and saved.get("archive_signature")==archive_signature
+        conflicts = [] if previously_checked else strategy_conflicts(names, history, treatment, setting, locations)
         if not conflicts:
             meta["visual_treatment"] = treatment
             meta["setting"] = setting
             if result is not saved:
                 saved = dict(signature=signature, strategies=names, treatment=treatment, setting=setting, locations=locations, scenes=[])
+            saved["archive_signature"] = archive_signature
             break
         print(f"[ARTE] Ajustando el desglose: {str(conflicts)[:500]}", flush=True)
         prompt += " Corrige estas colisiones: " + str(conflicts)
     else:
-        raise RuntimeError(
+        raise SceneDesignError(
             "No se consiguió un desglose original para todas las frases."
         )
     layout_feedback = dict(saved.get("layout_feedback", {}))
@@ -455,7 +503,7 @@ unidades, que mantenga el sujeto dentro. Sin texto, URLs ni medios externos. Col
                  "Distingue distancias por escala, silueta y oclusión. Deja legibles el mecanismo y los subtítulos.")
         if str(index) in layout_feedback:
             spec += " En el encuadre anterior: " + layout_feedback[str(index)]
-        for _ in range(3):
+        for _ in range(5):
             try:
                 scene = author_scene(spec) if meta.get("serie") else _call_gemini_json(spec, timeout_sec=75)
                 if not scene:
@@ -482,7 +530,7 @@ unidades, que mantenga el sujeto dentro. Sin texto, URLs ni medios externos. Col
                 spec += (" Corrige la pieza principal y su movimiento en subjectIndex y motion. "
                          if meta.get("serie") else " Corrige las piezas animadas y sus keys. ") + reason
         else:
-            raise RuntimeError(f"No se pudo generar el plano {index+1}/{len(lines)} ({name}): {reason}")
+            raise SceneDesignError(f"No se pudo generar el plano {index+1}/{len(lines)} ({name}): {reason}")
         return scene
 
     # Las estrategias ya se auditaron en conjunto. Dos solicitudes simultáneas acortan
@@ -520,12 +568,26 @@ unidades, que mantenga el sujeto dentro. Sin texto, URLs ni medios externos. Col
             try:
                 scenes[index] = task.result()
             except Exception as exc:
+                layout_feedback[str(index)] = str(exc)
+                save_progress()
                 if failure is None:
                     failure = exc
                     for pending in futures:
                         pending.cancel()
             else:
                 save_progress()
+                done_cnt = sum(1 for s in scenes if s is not None)
+                try:
+                    from whatsapp_monitor import update_live_progress
+                    update_live_progress({
+                        "progress_pct": min(44, max(23, round(22 + (done_cnt / max(1, len(lines))) * 22))),
+                        "phase": f"3/3 Diseñando maquetas 3D originales ({done_cnt}/{len(lines)})",
+                        "step_detail": f"Plano {done_cnt}/{len(lines)} diseñado ({setting})",
+                        "shots_designed": done_cnt,
+                        "shots_total": len(lines),
+                    })
+                except Exception:
+                    pass
                 print(f"[ARTE] Plano original {index+1}/{len(lines)} diseñado.", flush=True)
         if failure is not None:
             raise failure

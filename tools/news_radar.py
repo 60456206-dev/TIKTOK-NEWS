@@ -15,7 +15,9 @@ from html.parser import HTMLParser
 import json
 import re
 import sys
+import heapq
 import urllib.request
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Dict, List, Any, Optional, Set, Tuple
@@ -550,7 +552,7 @@ def get_node_attrib(elem: ET.Element, tag_names: List[str], attr: str = "href") 
 
 def fetch_feed(feed_info: Dict[str, Any], max_items: int = 25) -> List[Dict[str, Any]]:
     items = []
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    headers = {"Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"}
     now_ts = datetime.now(timezone.utc).timestamp()
 
     try:
@@ -623,6 +625,13 @@ def scan_all_sources() -> List[Dict[str, Any]]:
     return all_news
 
 
+class _ArticleRegion:
+    def __init__(self, tag: str):
+        self.tag = tag
+        self.paragraphs: List[str] = []
+        self.first_child: Dict[str, "_ArticleRegion"] = {}
+
+
 class _ArticleHTMLParser(HTMLParser):
     """Extractor HTML sin dependencias externas centrado en párrafos editoriales reales."""
 
@@ -631,23 +640,24 @@ class _ArticleHTMLParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
-        self._main_depth = 0
-        self._in_p = False
-        self._p_in_main = False
+        self.body = _ArticleRegion("body")
+        self._regions = [self.body]
+        self._p_region: Optional[_ArticleRegion] = None
         self._p_buf: List[str] = []
-        self.article_paragraphs: List[str] = []
-        self.body_paragraphs: List[str] = []
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         t = (tag or "").lower()
         if t in self._SKIP_TAGS:
             self._skip_depth += 1
             return
+        if self._skip_depth:
+            return
         if t in ("article", "main"):
-            self._main_depth += 1
-        elif t == "p" and self._skip_depth == 0:
-            self._in_p = True
-            self._p_in_main = self._main_depth > 0
+            region = _ArticleRegion(t)
+            self._regions[-1].first_child.setdefault(t, region)
+            self._regions.append(region)
+        elif t == "p":
+            self._p_region = self._regions[-1]
             self._p_buf = []
 
     def handle_endtag(self, tag: str) -> None:
@@ -655,19 +665,19 @@ class _ArticleHTMLParser(HTMLParser):
         if t in self._SKIP_TAGS:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
-        if t in ("article", "main"):
-            self._main_depth = max(0, self._main_depth - 1)
-        elif t == "p" and self._in_p:
+        if self._skip_depth:
+            return
+        if t in ("article", "main") and t == self._regions[-1].tag:
+            self._regions.pop()
+        elif t == "p" and self._p_region is not None:
             text = re.sub(r"\s+", " ", html.unescape("".join(self._p_buf))).strip()
             if len(text) >= 40 and not _looks_like_boilerplate(text):
-                if self._p_in_main:
-                    self.article_paragraphs.append(text)
-                self.body_paragraphs.append(text)
-            self._in_p = False
+                self._p_region.paragraphs.append(text)
+            self._p_region = None
             self._p_buf = []
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0 and self._in_p and data:
+        if self._skip_depth == 0 and self._p_region is not None and data:
             self._p_buf.append(data)
 
 
@@ -676,6 +686,13 @@ def _looks_like_boilerplate(text: str) -> bool:
     noise_markers = (
         "accept all cookies", "cookie policy", "subscribe to our newsletter",
         "sign up for our", "all rights reserved", "privacy policy",
+        "subscribe now", "subscribers only", "subscribe to continue", "subscribe to read",
+        "subscription to continue", "subscription to read", "subscriber-only",
+        "log in to read", "sign in to continue", "register to continue",
+        "suscríbete", "suscribete", "suscríbase", "hazte suscriptor", "solo para suscriptores",
+        "exclusivo para suscriptores", "inicia sesión para", "regístrate para",
+        "activa tu suscripción", "contrata una suscripción", "continuar leyendo",
+        "seguir leyendo", "desbloquea el acceso", "unlimited access", "unlock this article",
         "terms of service", "política de privacidad", "aceptar cookies",
     )
     return any(m in low for m in noise_markers)
@@ -691,8 +708,10 @@ def extract_article_text_from_html(html_str: str, max_chars: int = 4000) -> str:
         parser.close()
     except Exception:
         pass
-    chosen = parser.article_paragraphs if sum(len(p) for p in parser.article_paragraphs) >= 160 else parser.body_paragraphs
-    joined = " ".join(chosen)
+    # El primer artículo del contenido principal conserva sus límites aunque esté vacío o sea de pago.
+    main = parser.body.first_child.get("main", parser.body)
+    article = main.first_child.get("article", main)
+    joined = " ".join(article.paragraphs)
     joined = re.sub(r"\s+", " ", joined).strip()
     if len(joined) <= max_chars:
         return joined
@@ -799,6 +818,14 @@ def extract_verified_receipt_facts(article_text: str, title: str = "", source: s
     }
 
 
+def is_article_link(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in ("http", "https") and bool(parts.hostname and (parts.path.strip("/") or parts.query))
+    except ValueError:
+        return False
+
+
 def fetch_full_article_context(
     url: str,
     fallback_summary: str = "",
@@ -812,12 +839,16 @@ def fetch_full_article_context(
     """
     article_text = ""
     fetched_ok = False
+    downloaded = False
+    rejection = "El enlace no identifica un artículo"
     clean_url = (url or "").strip()
-    if clean_url.startswith(("http://", "https://")):
+    if is_article_link(clean_url):
         headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"}
         try:
             req = urllib.request.Request(clean_url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                if not is_article_link(resp.geturl()):
+                    raise ValueError("El enlace redirige a una portada general")
                 raw_bytes = resp.read(350_000)
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 charset = "utf-8"
@@ -826,22 +857,38 @@ def fetch_full_article_context(
                     charset = m_cs.group(1)
                 html_str = raw_bytes.decode(charset, errors="replace")
             extracted = extract_article_text_from_html(html_str, max_chars=4000)
-            if len(extracted) >= 80:
+            downloaded = True
+            terms = title_tokens(title) - {"del", "sus", "that", "this", "after", "new", "news",
+                                           "says", "how", "what", "why", "son", "cómo", "qué"}
+            matches = terms & title_tokens(extracted)
+            body_words = re.findall(r"\w+", extracted.casefold())
+            summary_words = re.findall(r"\w+", html.unescape(fallback_summary or "").casefold())
+            if len(extracted) < 80:
+                rejection = "Sin cuerpo editorial suficiente después de filtrar avisos"
+            elif body_words and " " + " ".join(body_words) + " " in " " + " ".join(summary_words) + " ":
+                rejection = "La página solo reproduce el resumen RSS"
+            elif title and (not terms or len(matches) < min(2, len(terms))):
+                rejection = "El cuerpo descargado no corresponde al titular"
+            else:
                 article_text = extracted
                 fetched_ok = True
+                rejection = ""
         except Exception as e:
+            rejection = f"Falló la descarga del artículo ({type(e).__name__})"
             print(f"[RADAR-FULLTEXT] Aviso leyendo artículo ({clean_url[:60]}): {e}", flush=True)
 
     if not article_text:
         article_text = re.sub(r"\s+", " ", (fallback_summary or title or "")).strip()
 
-    facts = extract_verified_receipt_facts(article_text, title=title, source=source)
+    facts = extract_verified_receipt_facts(article_text, title="" if fetched_ok else title, source=source)
     return {
         "article_text": article_text,
         "receipt_quote": facts["receipt_quote"],
         "highlight_phrase": facts["highlight_phrase"],
         "numbers": facts["numbers"],
         "technical_cause": facts["technical_cause"],
+        "downloaded": downloaded,
+        "rejection_reason": rejection,
         "fetched_ok": fetched_ok,
     }
 
@@ -874,6 +921,8 @@ def enrich_news_item(item: Dict[str, Any], fetch_remote: bool = True) -> Dict[st
     enriched["extracted_numbers"] = ctx["numbers"]
     enriched["technical_cause"] = ctx["technical_cause"]
     enriched["fetched_ok"] = ctx["fetched_ok"]
+    enriched["article_rejection"] = ctx.get("rejection_reason", "")
+    enriched["article_downloaded"] = ctx.get("downloaded", ctx["fetched_ok"])
     return enriched
 
 
@@ -947,7 +996,7 @@ Responde ÚNICAMENTE con un JSON con los índices ordenados y el motivo breve:
     return candidates
 
 
-def get_top_news_by_genre(genre_key: str, limit: int = 5) -> List[Dict[str, Any]]:
+def get_top_news_by_genre(genre_key: str, limit: Optional[int] = 5, *, all_news=None) -> List[Dict[str, Any]]:
     """
     Obtiene las mejores N noticias para un género específico, aplicando:
     1. En G1: Incidentes de vuelo reales siempre por encima de notas administrativas/comerciales.
@@ -955,7 +1004,8 @@ def get_top_news_by_genre(genre_key: str, limit: int = 5) -> List[Dict[str, Any]
     3. Deduplicación para que los N vídeos sean sobre temas distintos.
     4. Ajuste acotado por impacto humano con Gemini.
     """
-    all_news = scan_all_sources()
+    if all_news is None:
+        all_news = scan_all_sources()
     genre_items = [item for item in all_news if item["genre"] == genre_key]
     is_g1 = genre_key == "G1_AVIACION_CATASTROFES"
 
@@ -968,6 +1018,10 @@ def get_top_news_by_genre(genre_key: str, limit: int = 5) -> List[Dict[str, Any]
         ),
         reverse=True
     )
+
+    if limit is None:
+        # El selector verificará primero las URL alternativas del mismo suceso.
+        return rerank_by_human_impact_gemini(genre_items, genre_key=genre_key)
 
     # Deduplicación inteligente: asegurar que cada puesto sea una noticia diferente
     unique_items: List[Dict[str, Any]] = []
@@ -987,68 +1041,32 @@ def get_top_news_by_genre(genre_key: str, limit: int = 5) -> List[Dict[str, Any]
     return unique_items[:limit]
 
 
-def get_daily_4_genres() -> Dict[str, Dict[str, Any]]:
-    """
-    Selecciona exactamente la noticia número 1 de mayor impacto para cada uno de los 4 géneros.
-    Garantiza la producción de 4 vídeos diarios sin repetir temáticas.
-    """
-    genre_names = {
-        "G1_AVIACION_CATASTROFES": "✈️ AVIACIÓN INTERNACIONAL",
-        "G2_CIBERATAQUES_HACKERS": "💻 CIBERATAQUES & AMENAZAS",
-        "G3_IA_ROBOTICA": "🤖 INTELIGENCIA ARTIFICIAL & TECH",
-        "G4_ESPACIO_CIENCIA": "🚀 ESPACIO & CIENCIA EXTREMA",
-    }
+NEWS_GENRES = {
+    "G1_AVIACION_CATASTROFES": "✈️ AVIACIÓN INTERNACIONAL",
+    "G2_CIBERATAQUES_HACKERS": "💻 CIBERATAQUES & AMENAZAS",
+    "G3_IA_ROBOTICA": "🤖 INTELIGENCIA ARTIFICIAL & TECH",
+    "G4_ESPACIO_CIENCIA": "🚀 ESPACIO & CIENCIA EXTREMA",
+}
 
+
+def ranked_news_candidates(genres):
+    """Merge genre rankings from one RSS snapshot, retaining aviation incident priority."""
+    snapshot = scan_all_sources()
+    rankings = [get_top_news_by_genre(genre, limit=None, all_news=snapshot) for genre in genres]
+    return heapq.merge(*rankings, key=lambda item: (item["score"], item.get("timestamp", 0)), reverse=True)
+
+
+def get_daily_4_genres() -> Dict[str, Dict[str, Any]]:
+    """Selecciona una noticia por género de un único barrido RSS."""
+    snapshot = scan_all_sources()
     selected: Dict[str, Dict[str, Any]] = {}
 
-    for g, label in genre_names.items():
-        top_list = get_top_news_by_genre(g, limit=1)
+    for g, label in NEWS_GENRES.items():
+        top_list = get_top_news_by_genre(g, limit=1, all_news=snapshot)
         if top_list:
             chosen = top_list[0]
             chosen["genre_label"] = label
             selected[g] = chosen
-        else:
-            # Fallback temático garantizado
-            fallbacks = {
-                "G1_AVIACION_CATASTROFES": {
-                    "source_name": "Reporte de Emergencia NTSB",
-                    "title": "Misteriosa caída de altitud en jet privado sobre costa Atlántica",
-                    "link": "https://www.bbc.com/mundo",
-                    "summary": "Falla súbita de instrumentación obliga a descenso de emergencia a 2.000 pies.",
-                    "score": 5.0,
-                    "genre": g,
-                    "genre_label": label,
-                },
-                "G2_CIBERATAQUES_HACKERS": {
-                    "source_name": "The Hacker News",
-                    "title": "Ciberataque masivo desactiva sistemas de frío en cadenas de supermercados",
-                    "link": "https://thehackernews.com",
-                    "summary": "Ransomware provoca pérdidas millonarias al alterar sensores térmicos de distribución.",
-                    "score": 5.0,
-                    "genre": g,
-                    "genre_label": label,
-                },
-                "G3_IA_ROBOTICA": {
-                    "source_name": "Tom's Hardware",
-                    "title": "Empresas aceleran adopción de nodos de 2 nanómetros para chips de inteligencia artificial",
-                    "link": "https://www.tomshardware.com",
-                    "summary": "La nueva litografía extrema rompe barreras de eficiencia energética en centros de cómputo.",
-                    "score": 5.0,
-                    "genre": g,
-                    "genre_label": label,
-                },
-                "G4_ESPACIO_CIENCIA": {
-                    "source_name": "NASA Science",
-                    "title": "Telescopio detecta gigantesca llamarada solar en dirección a la magnetósfera",
-                    "link": "https://www.nasa.gov",
-                    "summary": "Emisión electromagnética de clase X amenaza con interferir satélites de navegación.",
-                    "score": 5.0,
-                    "genre": g,
-                    "genre_label": label,
-                },
-            }
-            selected[g] = fallbacks[g]
-
     return selected
 
 

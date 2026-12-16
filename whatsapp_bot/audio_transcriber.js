@@ -1,7 +1,10 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { execFileSync } = require('child_process');
+const { execFile } = require('child_process');
+const { promisify } = require('node:util');
+const runPython = promisify(execFile);
+let localTail = Promise.resolve();
 
 const DEFAULT_TRANSCRIPTION_MODELS = [
   'gemini-3.5-flash-lite',
@@ -9,26 +12,38 @@ const DEFAULT_TRANSCRIPTION_MODELS = [
   'gemini-3-flash-preview',
 ];
 
-function loadGeminiApiKey(workspaceDir, env = process.env, homeDir = os.homedir()) {
-  if (env.GEMINI_API_KEY && env.GEMINI_API_KEY.trim()) {
-    return env.GEMINI_API_KEY.trim();
-  }
+function loadEnvVarsFromFiles(workspaceDir, homeDir = os.homedir()) {
+  const loaded = {};
   const candidates = [
-    path.join(workspaceDir || process.cwd(), '.env'),
     path.join(homeDir, '.api_keys.env'),
     path.join(homeDir, 'TIKTOK-NEWS', '.env'),
+    path.join(workspaceDir || process.cwd(), '.env'),
   ];
   for (const filePath of candidates) {
     try {
       if (!fs.existsSync(filePath)) continue;
-      const content = fs.readFileSync(filePath, 'utf8');
-      const match = content.match(/^\s*(?:export\s+)?GEMINI_API_KEY\s*=\s*["']?([^"'\r\n#]+)["']?/m);
-      if (match && match[1] && match[1].trim()) {
-        return match[1].trim();
+      const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+      for (const rawLine of lines) {
+        let line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        if (line.startsWith('export ')) line = line.slice(7).trim();
+        const eqIdx = line.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const key = line.slice(0, eqIdx).trim();
+        const val = line.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
+        if (key && val) loaded[key] = val;
       }
     } catch (e) {}
   }
-  return '';
+  return loaded;
+}
+
+function loadGeminiApiKey(workspaceDir, env = process.env, homeDir = os.homedir()) {
+  if (env.GEMINI_API_KEY && env.GEMINI_API_KEY.trim()) {
+    return env.GEMINI_API_KEY.trim();
+  }
+  const loaded = loadEnvVarsFromFiles(workspaceDir, homeDir);
+  return (loaded.GEMINI_API_KEY || '').trim();
 }
 
 function normalizeAudioMimeType(rawMime) {
@@ -37,7 +52,7 @@ function normalizeAudioMimeType(rawMime) {
   return base;
 }
 
-function tryWhisperLocalFallback(base64Data, mimeType) {
+async function tryWhisperLocalFallback(base64Data, mimeType, run = runPython) {
   const ext = mimeType.includes('mp4')
     ? '.m4a'
     : mimeType.includes('mpeg')
@@ -45,12 +60,10 @@ function tryWhisperLocalFallback(base64Data, mimeType) {
     : mimeType.includes('wav')
     ? '.wav'
     : '.ogg';
-  const tmpFile = path.join(
-    os.tmpdir(),
-    `wa_ptt_${process.pid}_${Date.now()}${ext}`
-  );
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'radar-voz-'));
+  const tmpFile = path.join(directory, 'nota' + ext);
   try {
-    fs.writeFileSync(tmpFile, Buffer.from(base64Data, 'base64'));
+    await fs.promises.writeFile(tmpFile, Buffer.from(base64Data, 'base64'), {mode: 0o600});
     const pyScript = [
       'import subprocess, sys, numpy as np',
       'from faster_whisper import WhisperModel',
@@ -60,18 +73,12 @@ function tryWhisperLocalFallback(base64Data, mimeType) {
       'segs, _ = m.transcribe(arr, language="es")',
       'print(" ".join(s.text.strip() for s in segs if s.text.strip()).strip())',
     ].join('; ');
-    const out = execFileSync('python3', ['-c', pyScript, tmpFile], {
-      encoding: 'utf8',
-      timeout: 25000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    return out || '';
-  } catch (e) {
-    return '';
+    const {stdout} = await run('python3', ['-c', pyScript, tmpFile], {
+      encoding: 'utf8', timeout: 25000, killSignal: 'SIGKILL',
+    });
+    return stdout.trim();
   } finally {
-    try {
-      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
-    } catch (e) {}
+    await fs.promises.rm(directory, {recursive: true, force: true});
   }
 }
 
@@ -152,7 +159,9 @@ async function transcribeAudioBase64(
   }
 
   if (options.enableLocalWhisper !== false) {
-    const localText = tryWhisperLocalFallback(base64Data, mimeType);
+    const task = localTail.then(() => tryWhisperLocalFallback(base64Data, mimeType, options.runLocal));
+    localTail = task.catch(() => {});
+    const localText = await task;
     if (localText) {
       return localText;
     }
@@ -163,6 +172,7 @@ async function transcribeAudioBase64(
 
 module.exports = {
   DEFAULT_TRANSCRIPTION_MODELS,
+  loadEnvVarsFromFiles,
   loadGeminiApiKey,
   normalizeAudioMimeType,
   transcribeAudioBase64,

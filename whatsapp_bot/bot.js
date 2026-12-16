@@ -23,7 +23,12 @@ const os = require('os');
 const { exec, spawn } = require('child_process');
 
 const {
+  getOwnerChat,
+  recoverUnread,
+  getFailureReport,
+  deliveryReference,
   findSentDocument,
+  findSentCover,
   serializedMessageId,
   hasApprovedVisualReview,
   readApprovedDelivery,
@@ -41,7 +46,9 @@ const {
   classifyWhatsAppIntent,
   resolveNaturalIntentWithGemini,
 } = require('./bot_helpers');
-const { transcribeAudioBase64 } = require('./audio_transcriber');
+const { loadEnvVarsFromFiles, transcribeAudioBase64 } = require('./audio_transcriber');
+
+const {ProductionQueue, controlTurn, stateDirectory} = require('./production_queue');
 
 const PORT = process.env.PORT || 5050;
 const AUTH_DIR = path.join(os.homedir(), '.wwebjs_auth');
@@ -56,10 +63,11 @@ let currentQR = null;
 let ownerWid = null;
 let botWid = null;
 let botLid = null;
-let activeProductionChild = null;
 let activeAgyChild = null;
 let activeRecoveryPromise = null;
-const productionQueue = [];
+const stateDir = stateDirectory(WORKSPACE_DIR, os.homedir(), process.env);
+const productionQueue = new ProductionQueue(stateDir);
+const authEnv = {...loadEnvVarsFromFiles(WORKSPACE_DIR, os.homedir()), ...process.env};
 const sentMessageIds = new BoundedIdSet(500);
 const processedMsgIds = new BoundedIdSet(500);
 const recentChatBuffer = new RecentConversationBuffer(8, 280);
@@ -73,35 +81,28 @@ function loadOwner() {
 loadOwner();
 
 function isProductionProcessRunning() {
-  if (activeProductionChild && activeProductionChild.exitCode === null && !activeProductionChild.killed) {
-    return Promise.resolve(true);
-  }
-  return new Promise((resolve) => {
-    exec('ps aux | grep -E "ejecutar_todo\\.py|pipeline_autonomo\\.py|flow_generator\\.py|ensamblador_final\\.py" | grep -v grep', (err, stdout) => {
-      resolve(Boolean(stdout && stdout.trim()));
-    });
-  });
+  return controlTurn(stateDir, 'estado').then(answer => answer === 'activo');
 }
 
 // -----------------------------------------------------------------------------
 // Funciones de Inspección del Proyecto y Servidor
 // -----------------------------------------------------------------------------
 
-function findLatestVideo() {
+function findLatestVideos(limit = 1) {
   const entregasDir = path.join(WORKSPACE_DIR, 'entregas');
-  if (!fs.existsSync(entregasDir)) return null;
+  if (!fs.existsSync(entregasDir)) return [];
 
   let candidates = [];
   function walk(dir, depth = 0) {
     try {
       const items = fs.readdirSync(dir);
       for (const item of items) {
-        if (item === '_build_nle' || item === 'shots' || item.startsWith('.')) continue;
+        if (item === '_build_nle' || item === 'shots' || item === 'fuentes' || item.startsWith('.')) continue;
         const full = path.join(dir, item);
         const stat = fs.statSync(full);
-        if (stat.isDirectory() && depth < 2) {
+        if (stat.isDirectory() && depth < 1) {
           walk(full, depth + 1);
-        } else if (item.endsWith('.mp4') && !item.includes('_QC_')) {
+        } else if (!stat.isDirectory() && item.endsWith('.mp4') && !item.includes('_QC_')) {
           candidates.push({ path: full, size: stat.size, mtime: stat.mtimeMs, name: item });
         }
       }
@@ -109,7 +110,7 @@ function findLatestVideo() {
   }
   walk(entregasDir);
 
-  if (candidates.length === 0) return null;
+  if (candidates.length === 0) return [];
 
   // Priorizar NOTICIERO_FINAL_62S.mp4 si existe, luego *FINAL*.mp4, luego más reciente
   candidates.sort((a, b) => {
@@ -119,7 +120,23 @@ function findLatestVideo() {
     return b.mtime - a.mtime;
   });
 
-  return candidates.find(video => hasApprovedVisualReview(path.dirname(video.path))) || null;
+  const approved = [];
+  const seenDirs = new Set();
+  const maxItems = Math.max(1, Math.min(10, Number(limit) || 1));
+  for (const video of candidates) {
+    const dir = path.dirname(video.path);
+    if (seenDirs.has(dir)) continue;
+    if (hasApprovedVisualReview(dir)) {
+      seenDirs.add(dir);
+      approved.push(video);
+      if (approved.length >= maxItems) break;
+    }
+  }
+  return approved;
+}
+
+function findLatestVideo() {
+  return findLatestVideos(1)[0] || null;
 }
 
 function readProductionStatus() {
@@ -147,7 +164,6 @@ async function recoverWhatsAppClient(reason = 'sesión desconectada') {
     try {
       await client.destroy();
     } catch (e) {}
-    cleanStaleChromeLocks(AUTH_DIR);
     await new Promise((r) => setTimeout(r, 1800));
     try {
       await client.initialize();
@@ -165,16 +181,16 @@ async function recoverWhatsAppClient(reason = 'sesión desconectada') {
   return activeRecoveryPromise;
 }
 
-async function trackAndSend(targetWid, content, options = undefined) {
+async function trackAndSend(targetWid, content, options = {}) {
   try {
-    const sent = await client.sendMessage(targetWid, content, options);
+    const sent = await client.sendMessage(targetWid, content, {...options, sendSeen: false});
     sentMessageIds.add(serializedMessageId(sent?.id));
     return sent;
   } catch (err) {
     if (isDetachedFrameError(err)) {
       const recovered = await recoverWhatsAppClient(err.message);
       if (recovered) {
-        const retrySent = await client.sendMessage(targetWid, content, options);
+        const retrySent = await client.sendMessage(targetWid, content, {...options, sendSeen: false});
         sentMessageIds.add(serializedMessageId(retrySent?.id));
         return retrySent;
       }
@@ -212,19 +228,38 @@ async function deliverPackage(targetWid, deliveryDir, reuseSent) {
 
   const sizeMb = (master.length / (1024 * 1024)).toFixed(1);
   const fileHash = Buffer.from(masterHash, 'hex').toString('base64');
-  const chat = new Chat(client, { id: { _serialized: targetWid } });
+  const coverFileHash = Buffer.from(coverHash, 'hex').toString('base64');
+  const reference = deliveryReference(masterHash, coverHash);
+  let chat = null;
+  if (typeof client.getChatById === 'function') {
+    try {
+      chat = await client.getChatById(targetWid);
+    } catch (e) {
+      chat = null;
+    }
+  }
+  if (!chat) {
+    chat = new Chat(client, { id: { _serialized: targetWid } });
+  }
   const recentDocument = async (since = 0) => findSentDocument(
-    await chat.fetchMessages({ limit: 24, fromMe: true }), fileHash, since
+    await chat.fetchMessages({ limit: 24, fromMe: true }), fileHash, since, reference
+  );
+  const recentCover = async (since = 0) => findSentCover(
+    await chat.fetchMessages({ limit: 24, fromMe: true }), coverFileHash, since, reference
   );
   const coverReceipt = await deliverReviewedCover({
     deliveryDir, targetWid, masterHash, coverHash, reuseSent,
-    sendCover: () => trackAndSend(targetWid, new MessageMedia('image/jpeg', cover.toString('base64'), 'PORTADA_TIKTOK_916.jpg'), {
-      caption: `🖼️ *PORTADA OFICIAL 9:16 (MINIATURA TIKTOK)*\n📌 *Titular:* ${newsTitle}\n📐 *Formato:* 1080x1920 (Safe Zone 3:4 centrado)\n💡 _Usa esta portada al subir tu vídeo a TikTok para maximizar clics._`,
+    sendCover: () => client.sendMessage(targetWid, new MessageMedia('image/jpeg', cover.toString('base64'), 'PORTADA_TIKTOK_916.jpg'), {
+      sendSeen: false,
+      caption: `🖼️ *PORTADA OFICIAL 9:16 (MINIATURA TIKTOK)*\n📌 *Titular:* ${newsTitle}\n📐 *Formato:* 1080x1920 (Safe Zone 3:4 centrado)\n💡 _Usa esta portada al subir tu vídeo a TikTok para maximizar clics._\n${reference}`,
       waitUntilMsgSent: true,
     }),
     lookup: id => client.getMessageById(id),
+    recentCover,
   });
   const ownerReceiptPath = reuseSent && targetWid === ownerWid
+    ? path.join(deliveryDir, 'WHATSAPP_RECIBO.json') : null;
+  const fallbackOwnerReceiptPath = !reuseSent && targetWid === ownerWid
     ? path.join(deliveryDir, 'WHATSAPP_RECIBO.json') : null;
   function receiptFor(messageId, ack, serializedId) {
     const record = {messageId, ack, sha256_master: masterHash, sha256_portada: coverHash,
@@ -233,6 +268,8 @@ async function deliverPackage(targetWid, deliveryDir, reuseSent) {
     if (serializedId) record.documento_id_serializado = serializedId;
     if (ownerReceiptPath) {
       writeReceipt(ownerReceiptPath, {...record, comprobado_utc: new Date().toISOString()});
+    } else if (fallbackOwnerReceiptPath && confirmsMessage(messageId, ack) && !fs.existsSync(fallbackOwnerReceiptPath)) {
+      writeReceipt(fallbackOwnerReceiptPath, {...record, comprobado_utc: new Date().toISOString()});
     }
     return record;
   }
@@ -244,7 +281,7 @@ async function deliverPackage(targetWid, deliveryDir, reuseSent) {
       if (confirmsMessage(saved.messageId, saved.ack)) return receiptFor(saved.messageId, saved.ack);
       if (saved.documento_id_serializado) {
         const pending = await client.getMessageById(saved.documento_id_serializado);
-        if (findSentDocument([pending], fileHash)) return receiptFor(pending.id.id, pending.ack);
+        if (findSentDocument([pending], fileHash, 0, reference, saved.documento_id_serializado)) return receiptFor(pending.id.id, pending.ack);
         if (pending?.ack !== -1) {
           const confirmed = await recentDocument();
           if (confirmed) return receiptFor(confirmed.id.id, confirmed.ack);
@@ -277,7 +314,7 @@ async function deliverPackage(targetWid, deliveryDir, reuseSent) {
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `${tiktokCaption || hashtags}\n` +
     `━━━━━━━━━━━━━━━━━━━━\n\n` +
-    `_Generado de forma autónoma por TikTok Radar._`;
+    `_Generado de forma autónoma por TikTok Radar._\n${reference}`;
 
   const videoMedia = new MessageMedia('video/mp4', master.toString('base64'), 'NOTICIERO_FINAL_62S.mp4');
   // Enviar siempre el MP4 como documento para evitar la recompresión de WhatsApp y preservar calidad nativa 1080x1920
@@ -287,6 +324,7 @@ async function deliverPackage(targetWid, deliveryDir, reuseSent) {
   let sendError;
   try {
     document = await client.sendMessage(targetWid, videoMedia, {
+      sendSeen: false,
       caption: videoCaption,
       sendMediaAsDocument: sendAsDoc,
       waitUntilMsgSent: true,
@@ -297,16 +335,17 @@ async function deliverPackage(targetWid, deliveryDir, reuseSent) {
   }
   const documentKey = serializedMessageId(document?.id);
   if (ownerReceiptPath && document?.fromMe && document.type === 'document' && document.id?.id &&
-      documentKey && document.ack !== -1 && !findSentDocument([document], fileHash, since)) {
+      documentKey && document.ack !== -1 && !findSentDocument([document], fileHash, since, reference, documentKey)) {
     receiptFor(document.id.id, 0, documentKey);
   }
   // WhatsApp puede guardar el documento aunque sendMessage no devuelva su modelo.
   for (const delay of [0, 1000, 2500, 5000]) {
-    if (findSentDocument([document], fileHash, since)) break;
+    if (findSentDocument([document], fileHash, since, reference, documentKey)) break;
     if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-    document = await recentDocument(since);
+    if (documentKey) document = await client.getMessageById(documentKey);
+    if (!findSentDocument([document], fileHash, since, reference, documentKey)) document = await recentDocument(since);
   }
-  if (!findSentDocument([document], fileHash, since)) {
+  if (!findSentDocument([document], fileHash, since, reference, documentKey)) {
     throw sendError || new Error('WhatsApp aún no confirma el documento con la huella del MP4.');
   }
   sentMessageIds.add(serializedMessageId(document.id));
@@ -315,12 +354,39 @@ async function deliverPackage(targetWid, deliveryDir, reuseSent) {
   return receipt;
 }
 
+function formatProgressBar(pct) {
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  const filled = Math.round(clamped / 10);
+  return `[${'█'.repeat(filled)}${'░'.repeat(10 - filled)}] ${clamped}%`;
+}
+
+function buildLiveStatusSummary(isRunning, liveStatus) {
+  if (isRunning && liveStatus.state === 'running') {
+    const pct = Number.isFinite(Number(liveStatus.progress_pct)) ? `${Math.round(Number(liveStatus.progress_pct))}%` : 'en progreso';
+    const detail = liveStatus.step_detail ? ` (${liveStatus.step_detail})` : '';
+    const eta = Number.isFinite(Number(liveStatus.eta_sec)) && Number(liveStatus.eta_sec) > 0
+      ? ` | ETA ~${Math.ceil(Number(liveStatus.eta_sec) / 60)} min`
+      : '';
+    return `PRODUCIENDO AHORA MISMO: ${pct} - ${liveStatus.phase || 'Procesando'}${detail}${eta} | Tema: "${liveStatus.title || liveStatus.topic || liveStatus.target || 'En curso'}"`;
+  }
+  if (['failed', 'blocked_qc', 'cancelled'].includes(liveStatus.state)) {
+    return `LIBRE (sin render activo). Última ejecución se detuvo (${liveStatus.state}): ${String(liveStatus.last_error || '').slice(0, 140)}`;
+  }
+  if (liveStatus.state === 'completed') {
+    const delivery = liveStatus.whatsapp_attachment_sent === false ? ' · sin envío a WhatsApp' : '';
+    return `LIBRE. Último vídeo completado: "${liveStatus.title || 'listo en entregas'}"${delivery}.`;
+  }
+  return 'LIBRE. No hay un vídeo completado en el estado actual.';
+}
+
 async function getProjectCondition() {
   const entregasDir = path.join(WORKSPACE_DIR, 'entregas');
+  const isRunning = await isProductionProcessRunning();
+  const liveStatus = readProductionStatus();
   let newsTitle = 'Sin producciones recientes registradas';
   let dateFolder = 'Ninguna';
   let totalShotsReady = 0;
-  let plannedTotal = 13;
+  let plannedTotal = 10;
   let flowPlanned = 0;
   let motionPlanned = 0;
   let hasFinalVideo = false;
@@ -328,6 +394,7 @@ async function getProjectCondition() {
 
   if (fs.existsSync(entregasDir)) {
     const folders = fs.readdirSync(entregasDir)
+      .filter(name => !name.startsWith('.') && name !== 'DEMO_LOWPOLY_POLIGONOS_3D' && name !== 'PRUEBA_ELITE_TOY_SCHOLAR')
       .map(name => ({ name, full: path.join(entregasDir, name) }))
       .filter(item => {
         try { return fs.statSync(item.full).isDirectory(); } catch (e) { return false; }
@@ -335,20 +402,27 @@ async function getProjectCondition() {
       .sort((a, b) => fs.statSync(b.full).mtimeMs - fs.statSync(a.full).mtimeMs);
 
     if (folders.length > 0) {
-      const latestCompleted = folders.find(f => fs.existsSync(path.join(f.full, 'NOTICIERO_FINAL_62S.mp4')));
-      const latest = latestCompleted || folders[0];
-      dateFolder = latest.name;
-      const shotsDir = path.join(latest.full, 'shots');
-      if (fs.existsSync(shotsDir)) {
+      let chosen = null;
+      if (isRunning && liveStatus.delivery_dir && fs.existsSync(liveStatus.delivery_dir)) {
+        chosen = { name: path.basename(liveStatus.delivery_dir), full: liveStatus.delivery_dir };
+      } else {
+        chosen = folders.find(f => fs.existsSync(path.join(f.full, 'NOTICIERO_FINAL_62S.mp4'))) || folders[0];
+      }
+      dateFolder = chosen.name;
+      const shotsDir = path.join(chosen.full, 'shots');
+      const migaCacheDir = path.join(chosen.full, '.render_miga');
+      if (fs.existsSync(migaCacheDir)) {
+        totalShotsReady = fs.readdirSync(migaCacheDir).filter(f => /^SH\d+.*\.mp4$/.test(f)).length;
+      } else if (fs.existsSync(shotsDir)) {
         totalShotsReady = fs.readdirSync(shotsDir).filter(f => f.endsWith('.mp4')).length;
       }
-      const finalVid = path.join(latest.full, 'NOTICIERO_FINAL_62S.mp4');
+      const finalVid = path.join(chosen.full, 'NOTICIERO_FINAL_62S.mp4');
       if (fs.existsSync(finalVid)) {
         hasFinalVideo = true;
         finalVideoSize = (fs.statSync(finalVid).size / (1024 * 1024)).toFixed(1) + ' MB';
       }
-      const metaFile = path.join(latest.full, 'metadata.json');
-      const promptFile = path.join(latest.full, 'PROMPTS_PRODUCCION.json');
+      const metaFile = path.join(chosen.full, 'metadata.json');
+      const promptFile = path.join(chosen.full, 'PROMPTS_PRODUCCION.json');
       let visualStyle = '';
       let renderEngine = '';
       let beatCount = 0;
@@ -358,7 +432,9 @@ async function getProjectCondition() {
           newsTitle = data.title || data.noticia?.titulo || newsTitle;
           visualStyle = String(data.visual_style || data.story_metrics?.visualStyle || '');
           renderEngine = String(data.render_engine || '');
-          if (Array.isArray(data.beat_timeline) && data.beat_timeline.length > 0) {
+          if (Array.isArray(data.beats) && data.beats.length > 0) {
+            beatCount = data.beats.length;
+          } else if (Array.isArray(data.beat_timeline) && data.beat_timeline.length > 0) {
             beatCount = data.beat_timeline.length;
           }
           const plannedShots = Array.isArray(data.shots) && data.shots.length > 0
@@ -368,6 +444,8 @@ async function getProjectCondition() {
             plannedTotal = plannedShots.length;
             flowPlanned = plannedShots.filter(s => s.render_mode === 'flow' || s.source === 'flow_primario').length;
             motionPlanned = plannedTotal - flowPlanned;
+          } else if (beatCount > 0) {
+            plannedTotal = beatCount;
           }
         } catch (e) {}
       } else if (fs.existsSync(promptFile)) {
@@ -384,28 +462,56 @@ async function getProjectCondition() {
 
       const isNative3DMaster =
         visualStyle === 'blocky_scholar_cinema' ||
+        renderEngine.includes('serie_') ||
         (renderEngine === 'remotion_master_v1' && flowPlanned === 0);
       if (isNative3DMaster && hasFinalVideo) {
         plannedTotal = beatCount || plannedTotal;
         totalShotsReady = plannedTotal;
+      } else if (isRunning && Number.isFinite(Number(liveStatus.shots_rendered))) {
+        totalShotsReady = Number(liveStatus.shots_rendered);
+        if (Number.isFinite(Number(liveStatus.shots_total)) && Number(liveStatus.shots_total) > 0) {
+          plannedTotal = Number(liveStatus.shots_total);
+        }
       }
     }
   }
 
-  const isRunning = await isProductionProcessRunning();
-  const liveStatus = readProductionStatus();
   let liveBlock = '';
-  if (isRunning && liveStatus.state === 'running') {
+  if (isRunning) {
     const elapsedSec = liveStatus.started_epoch
       ? Math.max(0, Math.round(Date.now() / 1000 - Number(liveStatus.started_epoch)))
       : 0;
     const mins = Math.floor(elapsedSec / 60);
     const secs = elapsedSec % 60;
-    const activeTopic = liveStatus.title || liveStatus.topic || liveStatus.target || 'En curso';
+    let pct = Number(liveStatus.progress_pct);
+    if (!Number.isFinite(pct) || pct <= 0) {
+      pct = plannedTotal > 0 && totalShotsReady > 0
+        ? Math.min(92, Math.round(25 + (totalShotsReady / plannedTotal) * 62))
+        : Math.min(85, Math.max(8, Math.round((elapsedSec / 600) * 85)));
+    }
+    let etaText = 'calculando...';
+    if (Number.isFinite(Number(liveStatus.eta_sec)) && Number(liveStatus.eta_sec) > 0) {
+      const rem = Math.round(Number(liveStatus.eta_sec));
+      etaText = `~${Math.floor(rem / 60)}m ${rem % 60}s restantes`;
+    } else if (pct >= 12 && elapsedSec > 15) {
+      const estRem = Math.max(20, Math.round((elapsedSec / pct) * (100 - pct)));
+      etaText = `~${Math.floor(estRem / 60)}m ${estRem % 60}s restantes`;
+    }
+    const activeTopic = liveStatus.title || liveStatus.topic || liveStatus.target || newsTitle || 'En curso';
+    const detailLine = liveStatus.step_detail ? `• *Detalle:* ${liveStatus.step_detail}\n` : '';
     liveBlock =
+      `• *Avance Total:* \`${formatProgressBar(pct)}\`\n` +
       `• *Fase en Vivo:* ${liveStatus.phase || 'Procesando'}\n` +
+      detailLine +
       `• *Tema en Producción:* _${activeTopic}_\n` +
-      `• *Tiempo Transcurrido:* ${mins}m ${secs}s (estimado total ~7–12 min)\n`;
+      `• *Tiempo:* ${mins}m ${secs}s transcurridos (${etaText})\n`;
+  } else if (['failed', 'blocked_qc', 'cancelled'].includes(liveStatus.state)) {
+    liveBlock =
+      `• *Avance:* \`${formatProgressBar(0)}\` (No hay render en curso ahora mismo)\n` +
+      `• *Último intento detenido:* \`${String(liveStatus.last_error || 'Revisa !fallas').slice(0, 130)}\`\n`;
+  } else {
+    liveBlock =
+      `• *Avance:* \`${formatProgressBar(hasFinalVideo ? 100 : 0)}\` (${hasFinalVideo ? 'Último vídeo 100% terminado, sin render pendiente' : 'Sin render en curso'})\n`;
   }
   const queueLine =
     productionQueue.length > 0
@@ -414,102 +520,26 @@ async function getProjectCondition() {
 
   const archLine =
     flowPlanned === 0 && totalShotsReady > 0
-      ? `${totalShotsReady}/${plannedTotal} escenas 3D WebGL nativas (Remotion Master)`
+      ? `${totalShotsReady}/${plannedTotal} escenas 3D nativas`
       : flowPlanned > 0 || motionPlanned > 0
       ? `${totalShotsReady}/${plannedTotal} planos (${flowPlanned} Flow + ${motionPlanned} Remotion/HUD)`
       : `${totalShotsReady}/${plannedTotal} planos`;
 
   return (
-    `📊 *CONDICIÓN DEL PROYECTO (TIKTOK RADAR 3D)*\n\n` +
-    `• *Carpeta de producción:* \`${dateFolder}\`\n` +
-    `• *Último Máster:* _${newsTitle}_\n` +
-    `• *Arquitectura:* ${archLine}.\n` +
-    `• *Vídeo Final:* ${hasFinalVideo ? `Ensamblado (${finalVideoSize})` : '⏳ Pendiente de ensamblaje'}\n` +
-    `• *Motor Autónomo:* ${isRunning ? '🚀 PRODUCIENDO AHORA MISMO' : '💤 Libre (100% autónomo)'}\n` +
+    `📊 *AVANCE Y CONDICIÓN DEL PROYECTO (TIKTOK RADAR 3D)*\n\n` +
     liveBlock +
+    `• *Motor Autónomo:* ${isRunning ? '🚀 RENDERIZANDO AHORA MISMO' : '💤 Libre (ningún render corriendo ahora)'}\n` +
     queueLine +
-    `• *Estándar:* >60 s vertical 9:16 (Documento MP4 sin compresión).\n\n` +
-    `_Pídeme cualquier vídeo en lenguaje natural (ej. "anda generando otro" o "haz un video sobre...") o escribe *!video*._`
+    `• *Último Máster Listo:* _${newsTitle}_ (\`${dateFolder}\`)\n` +
+    `• *Planos:* ${archLine} · ${hasFinalVideo ? `MP4 listo (${finalVideoSize})` : '⏳ En preparación'}\n\n` +
+    `_Para pedir vídeos ya terminados escribe *"mándame el último video"* o *"mándame los 2 últimos videos"*. Para producir uno nuevo di *"anda generando otro"*._`
   );
 }
-
-function getFailureReport() {
-  const logFile = path.join(os.homedir(), 'produccion_radar.log');
-  const liveStatus = readProductionStatus();
-  let issues = [];
-
-  if (fs.existsSync(logFile)) {
-    const lines = fs.readFileSync(logFile, 'utf8').split('\n').slice(-120);
-    for (const line of lines) {
-      if (/ERROR|Exception|Traceback|ScriptReviewError|Falló|FAILED/i.test(line)) {
-        issues.push(line.trim());
-      }
-    }
-  }
-
-  const failed = ['failed', 'blocked_qc'].includes(liveStatus.state);
-  if (liveStatus.maintenance_warning) {
-    issues.push(`Mantenimiento: ${liveStatus.maintenance_warning}`);
-  }
-  const lastStatusNote =
-    failed && liveStatus.last_error
-      ? `\n• *Última incidencia registrada:* \`${String(liveStatus.last_error).slice(0, 140)}\` (${liveStatus.failed_at || ''})\n`
-      : liveStatus.state === 'completed'
-      ? `\n• *Última ejecución:* ✅ Completada (${liveStatus.qc_verdict || 'QC sin registrar'} · ${liveStatus.qc_score ?? 'N/D'}/100)\n`
-      : '';
-
-  if (issues.length === 0 && !failed) {
-    return (
-      `🛡️ *REPORTE DE ESTABILIDAD Y FALLAS:*\n\n` +
-      `✅ *ESTADO: 100% OPERATIVO Y SIN FALLAS RECIENTES*` +
-      lastStatusNote + `\n` +
-      `• Guion Académico + Feynman: Autorreparación multi-modelo activa.\n` +
-      `• Render 3D WebGL Remotion + Audio -14 LUFS: Operativo.\n` +
-      `• Bot WhatsApp AWS: Auto-recuperación de sesión y cola autónoma activas.`
-    );
-  } else {
-    const recent = issues.slice(-5).map(i => `⚠️ \`${i.slice(0, 110)}\``).join('\n');
-    return (
-      `⚠️ *REGISTRO RECIENTE DE INCIDENCIAS:*\n` +
-      lastStatusNote + `\n` +
-      (recent || '⚠️ Ver detalle en estado reciente.') + `\n\n` +
-      `_El motor cuenta con failover automático de modelos y candidatos._`
-    );
-  }
-}
-
-// -----------------------------------------------------------------------------
-// Utilidad: Limpieza de locks huérfanos de Chrome
-// -----------------------------------------------------------------------------
-function cleanStaleChromeLocks(dir) {
-  try {
-    const lockFiles = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
-    function walk(d) {
-      if (!fs.existsSync(d)) return;
-      const files = fs.readdirSync(d);
-      for (const f of files) {
-        const full = path.join(d, f);
-        try {
-          const st = fs.lstatSync(full);
-          if (st.isDirectory() && !st.isSymbolicLink()) {
-            walk(full);
-          } else if (lockFiles.includes(f) || st.isSymbolicLink()) {
-            fs.unlinkSync(full);
-            console.log(`[WA-BOT] 🧹 Eliminado lock residual de Chrome: ${full}`);
-          }
-        } catch (e) {}
-      }
-    }
-    walk(dir);
-  } catch (e) {}
-}
-
-cleanStaleChromeLocks(AUTH_DIR);
 
 // Helper para envío seguro a prueba de marcos desprendidos y IDs @lid (registra IDs enviados)
 async function safeReply(msg, text, targetChat) {
   try {
-    const sent = await msg.reply(text);
+    const sent = await msg.reply(text, undefined, {sendSeen: false});
     sentMessageIds.add(serializedMessageId(sent?.id));
     return sent;
   } catch (err1) {
@@ -585,6 +615,8 @@ client.on('auth_failure', (msg) => {
   console.error('[WA-BOT] ⚠️ Error en autenticación:', msg);
 });
 
+let recoveringUnread = null;
+let unreadRecovery = 'waiting';
 client.on('ready', async () => {
   isReady = true;
   currentQR = null;
@@ -600,52 +632,28 @@ client.on('ready', async () => {
     console.log(`[WA-BOT] Esperando primer mensaje autorizado para registrar dueño...`);
   }
 
-  // Recuperar mensajes no leídos solo del dueño autorizado (sin loops)
-  setTimeout(async () => {
-    try {
-      const chats = await client.getChats();
-      for (const chat of chats) {
-        if (chat.unreadCount > 0 && !chat.isGroup && chat.isUser) {
-          const chatWid = chat.id._serialized;
-          if (ownerWid && chatWid !== ownerWid) {
-            continue;
-          }
-          console.log(`[WA-BOT] 📬 Recuperando ${chat.unreadCount} mensaje(s) pendiente(s) en ${chat.name || chat.id.user}...`);
-          const unreadMsgs = await chat.fetchMessages({ limit: Math.min(5, chat.unreadCount) });
-          for (const umsg of unreadMsgs) {
-            const uid = serializedMessageId(umsg.id);
-            const isVoice = Boolean(umsg.hasMedia && (umsg.type === 'ptt' || umsg.type === 'audio'));
-            if (
-              !umsg.fromMe &&
-              (umsg.body || isVoice) &&
-              !(umsg.body || '').startsWith('🤖') &&
-              !processedMsgIds.has(uid) &&
-              !sentMessageIds.has(uid)
-            ) {
-              console.log(`[WA-BOT] ⚡ Procesando mensaje recuperado post-reinicio: "${umsg.body || `[${umsg.type}]`}"`);
-              client.emit('message_create', umsg);
-            }
-          }
-          try {
-            if (typeof chat.sendSeen === 'function') {
-              await chat.sendSeen().catch(() => {});
-            }
-          } catch (seenErr) {}
-        }
-      }
-    } catch (unreadErr) {
-      const em = String((unreadErr && unreadErr.message) || '');
-      if (em && em.length > 2) {
-        console.warn('[WA-BOT] Aviso en lectura de pendientes:', em);
-      }
-    }
-  }, 2500);
+  // Consultar solo al titular. Un grupo que no se pueda cargar no debe impedir sus pedidos.
+  unreadRecovery = 'running';
+  const recovery = (async () => {
+    if (!ownerWid) return;
+    const chat = await getOwnerChat(client, ownerWid, Chat);
+    await recoverUnread(chat, processMessage);
+  })();
+  recoveringUnread = recovery;
+  try {
+    await recovery;
+    if (recoveringUnread === recovery) unreadRecovery = ownerWid ? 'completed' : 'unbound';
+  } catch (error) {
+    if (recoveringUnread === recovery) unreadRecovery = 'failed';
+    console.warn('[WA-BOT] Mensajes pendientes de recuperar:', error.message);
+  } finally {
+    if (recoveringUnread === recovery) recoveringUnread = null;
+  }
 });
 
 client.on('disconnected', (reason) => {
   console.warn(`[WA-BOT] ⚠️ Desconectado de WhatsApp (${reason}). Reconectando en 5s...`);
   isReady = false;
-  cleanStaleChromeLocks(AUTH_DIR);
   setTimeout(() => {
     client.initialize().catch((err) => console.error('[WA-BOT] Error al reinicializar:', err));
   }, 5000);
@@ -680,83 +688,20 @@ setInterval(async () => {
   }
 }, 45000);
 
-function launchProductionJob(job) {
-  const { args, modeText, targetChat } = job;
-  const logFd = fs.openSync(path.join(os.homedir(), 'produccion_radar.log'), 'a');
-  let child;
-  try {
-    fs.writeSync(logFd, `\n[${new Date().toISOString()}] Producción autónoma WhatsApp: ${modeText} | args=${JSON.stringify(args)}\n`);
-    child = spawn('python3', ['-u', ...args], {
-      cwd: WORKSPACE_DIR,
-      detached: true,
-      stdio: ['ignore', logFd, logFd],
-    });
-  } finally {
-    fs.closeSync(logFd);
-  }
-
-  activeProductionChild = child;
-  child.on('exit', async (code) => {
-    if (activeProductionChild === child) {
-      activeProductionChild = null;
-    }
-    console.log(`[WA-BOT] Proceso de producción finalizó (code=${code}). Cola restante: ${productionQueue.length}`);
-    if (productionQueue.length > 0) {
-      const nextJob = productionQueue.shift();
-      try {
-        await trackAndSend(
-          nextJob.targetChat,
-          `🤖 🚀 *Iniciando siguiente pedido en cola...*\n🎯 *Objetivo:* ${nextJob.modeText}\n_Te enviaré la Portada 9:16 + MP4 nativo al terminar._`
-        );
-      } catch (e) {}
-      launchProductionJob(nextJob);
-    }
-  });
-  child.on('error', async (error) => {
-    if (activeProductionChild === child) {
-      activeProductionChild = null;
-    }
-    console.error('[WA-BOT] Error iniciando producción:', error.message);
-    if (targetChat) {
-      try {
-        await trackAndSend(targetChat, `🤖 ⚠️ No pude iniciar el proceso de producción: ${error.message}`);
-      } catch (e) {}
-    }
-  });
-  child.unref();
+function getChildEnv() {
+  return {
+    ...loadEnvVarsFromFiles(WORKSPACE_DIR),
+    ...process.env,
+  };
 }
 
-async function enqueueOrStartProduction({ msg, targetChat, args, modeText }) {
-  const alreadyRunning = await isProductionProcessRunning();
-  if (alreadyRunning) {
-    if (productionQueue.length >= 3) {
-      await safeReply(
-        msg,
-        '🤖 ⏳ Ya hay una producción en marcha y 3 pedidos en cola. Espera a que avance o escribe *!parar* para limpiar.',
-        targetChat
-      );
-      return;
-    }
-    productionQueue.push({ args, modeText, targetChat });
-    const liveStatus = readProductionStatus();
-    const currentPhase = liveStatus.phase ? `\n🔄 *En curso ahora:* ${liveStatus.phase}` : '';
-    await safeReply(
-      msg,
-      `🤖 🗂️ *Pedido guardado en cola autónoma (#${productionQueue.length})*\n` +
-      `🎯 *Siguiente vídeo:* ${modeText}` +
-      currentPhase +
-      `\n_Apenas termine el render actual, arrancaré este automáticamente y te lo enviaré por aquí._`,
-      targetChat
-    );
-    return;
-  }
-
-  await safeReply(
-    msg,
-    `🤖 🚀 *Iniciando producción 100% autónoma en AWS...*\n🎯 *Objetivo:* ${modeText}.\n_El motor investigará fuentes, validará el guion, grabará voz Puck, renderizará en 3D y te enviará la Portada + Documento MP4 aquí._`,
-    targetChat
-  );
-  launchProductionJob({ args, modeText, targetChat });
+async function enqueueOrStartProduction({msg, targetChat, args, modeText}) {
+  const running = await isProductionProcessRunning();
+  const messageId = serializedMessageId(msg.id);
+  if (!messageId) throw new Error('Falta la identidad del mensaje del pedido.');
+  productionQueue.add({args, modeText, targetChat: msg.fromMe ? ownerWid : targetChat}, messageId);
+  await safeReply(msg, (running ? 'Pedido guardado para el siguiente turno: ' :
+    'Pedido guardado para producir: ') + modeText, targetChat);
 }
 
 // Cola serializada para consultas abiertas a `agy`
@@ -771,6 +716,7 @@ function runNextAgyTask() {
 
   const child = spawn(agyCmd, ['--dangerously-skip-permissions', '-p', prompt], {
     cwd: WORKSPACE_DIR,
+    env: getChildEnv(),
     stdio: ['ignore', 'pipe', 'pipe']
   });
   activeAgyChild = child;
@@ -824,8 +770,7 @@ function runNextAgyTask() {
 // -----------------------------------------------------------------------------
 // Interacción Bidireccional: Mensajes del Dueño hacia el Bot
 // -----------------------------------------------------------------------------
-client.on('message_create', async (msg) => {
-  try {
+async function handleMessage(msg) {
     const msgId = serializedMessageId(msg.id);
     if (sentMessageIds.has(msgId) || processedMsgIds.has(msgId)) return;
 
@@ -840,7 +785,7 @@ client.on('message_create', async (msg) => {
     let body = (msg.body || '').trim();
     if (!body && !isAudioMsg) return;
 
-    const auth = authorizeMessage({ msg, senderWid, ownerWid, botWid, botLid, body });
+    const auth = authorizeMessage({ msg, senderWid, ownerWid, botWid, botLid, body, env: authEnv });
     if (!auth.allowed) {
       if (auth.reason !== 'outbound_to_other' && auth.reason !== 'non_direct_chat') {
         console.warn(`[WA-BOT SECURITY] 🚫 Mensaje ignorado de ${senderWid} (${auth.reason})`);
@@ -848,10 +793,18 @@ client.on('message_create', async (msg) => {
       return;
     }
 
-    processedMsgIds.add(msgId);
-
     const targetChat = auth.isSelfChat ? msg.to : senderWid;
     const senderNumber = (targetChat || '').replace(/@.*$/, '');
+
+    if (auth.bindOwner) {
+      writeReceipt(OWNER_FILE, {ownerWid: senderWid, phone: senderNumber,
+        botNumber: client.info?.wid?.user || '', registeredAt: new Date().toISOString()});
+      ownerWid = senderWid;
+    }
+    if (/^!(?:vincular|admin)(?:\s|$)/i.test(body)) {
+      await safeReply(msg, '🤖 Vinculación confirmada.', targetChat);
+      return;
+    }
 
     if (isAudioMsg && !body) {
       console.log(`[WA-BOT] 🎙️ Nota de voz recibida de +${senderNumber} (${msg.type}). Transcribiendo...`);
@@ -859,8 +812,7 @@ client.on('message_create', async (msg) => {
       try {
         const media = await msg.downloadMedia();
         if (!media || !media.data) {
-          await safeReply(msg, '🤖 ⚠️ No pude descargar el audio. Intenta enviarlo de nuevo.', targetChat);
-          return;
+          throw new Error('Audio pendiente de descarga.');
         }
         body = await transcribeAudioBase64(media.data, media.mimetype, WORKSPACE_DIR);
         console.log(`[WA-BOT] 🎙️ Audio transcrito de +${senderNumber}: "${body}"`);
@@ -868,28 +820,10 @@ client.on('message_create', async (msg) => {
       } catch (audioErr) {
         console.error('[WA-BOT] ⚠️ Error transcribiendo audio:', audioErr.message);
         await safeReply(msg, `🤖 ⚠️ No pude transcribir el audio: ${audioErr.message}`, targetChat);
-        return;
+        throw audioErr;
       }
     } else {
       console.log(`[WA-BOT] 💬 Mensaje autorizado de +${senderNumber}: "${body}"`);
-    }
-
-    if (auth.bindOwner) {
-      ownerWid = senderWid;
-      try {
-        fs.writeFileSync(OWNER_FILE, JSON.stringify({
-          ownerWid: senderWid,
-          phone: senderNumber,
-          botNumber: client.info?.wid?.user || '',
-          registeredAt: new Date().toISOString()
-        }, null, 2));
-        console.log(`[WA-BOT] 👑 ¡Registrado +${senderNumber} como Dueño/Administrador de AWS!`);
-      } catch (e) {}
-
-      if (auth.reason === 'pin_bind' || auth.reason === 'initial_bind') {
-        await safeReply(msg, `🤖 ✅ Vinculación confirmada. Dispositivo autorizado: +${senderNumber}`, targetChat);
-        return;
-      }
     }
 
     const historySnapshot = recentChatBuffer.formatContext();
@@ -898,21 +832,28 @@ client.on('message_create', async (msg) => {
     // Si es un mensaje natural o con errores de tipeo que apunta a producción/consulta,
     // resolver primero con Gemini NLU directo (~0.8s, 100% autónomo sin depender de `agy`).
     if (classified.intent === 'nlu_candidate' || classified.intent === 'chat_or_nlu') {
-      const nlu = await resolveNaturalIntentWithGemini(body, historySnapshot, WORKSPACE_DIR);
+      const runningNow = await isProductionProcessRunning();
+      const liveSummary = buildLiveStatusSummary(runningNow, readProductionStatus());
+      const nlu = await resolveNaturalIntentWithGemini(body, historySnapshot, WORKSPACE_DIR, {
+        liveStatusSummary: liveSummary,
+      });
       if (nlu) {
-        console.log(`[WA-BOT NLU] Intención resuelta (${nlu.model}): ${nlu.intent}${nlu.topic ? ` | topic="${nlu.topic}"` : ''}`);
+        console.log(`[WA-BOT NLU] Intención resuelta (${nlu.model}): ${nlu.intent}${nlu.topic ? ` | topic="${nlu.topic}"` : ''}${nlu.count > 1 ? ` | count=${nlu.count}` : ''}`);
         if (nlu.intent === 'generate_auto') {
-          classified = { intent: 'generate', command: parseGenerateCommand(body) };
+          classified = { intent: 'generate', command: parseGenerateCommand(body, {count: nlu.count, editorialNotes: nlu.editorialNotes}) };
         } else if (nlu.intent === 'generate_topic' && nlu.topic) {
           classified = {
             intent: 'generate',
             command: parseGenerateCommand('', {
               topic: nlu.topic,
+              count: nlu.count,
               editorialNotes: nlu.editorialNotes,
               pillar: nlu.pillar,
             }),
           };
-        } else if (['send_video', 'project_condition', 'failure_report', 'server_status', 'stop'].includes(nlu.intent)) {
+        } else if (nlu.intent === 'send_video') {
+          classified = { intent: 'send_video', count: nlu.count || 1 };
+        } else if (['project_condition', 'failure_report', 'server_status', 'stop'].includes(nlu.intent)) {
           classified = { intent: nlu.intent };
         } else if (nlu.intent === 'chat' && nlu.directReply) {
           recentChatBuffer.addTurn('user', body);
@@ -925,21 +866,39 @@ client.on('message_create', async (msg) => {
 
     recentChatBuffer.addTurn('user', body);
 
-    // ACCIÓN 1: ENVIAR ÚLTIMO VÍDEO APROBADO (!video / mandame el video)
+    // ACCIÓN 1: ENVIAR 1 O VARIOS VÍDEOS APROBADOS (!video / mandame los 2 ultimos videos)
     if (classified.intent === 'send_video') {
-      const vid = findLatestVideo();
-      if (!vid) {
-        await safeReply(msg, '🤖 Aún no hay vídeos en `entregas/`. Escribe *!generar* o pídeme un tema para producir uno.', targetChat);
+      const reqCount = Math.min(5, Math.max(1, Number(classified.count) || 1));
+      const vids = findLatestVideos(reqCount);
+      if (vids.length === 0) {
+        await safeReply(msg, '🤖 Aún no hay vídeos aprobados en `entregas/`. Escribe *!generar* o pídeme un tema para producir uno.', targetChat);
         return;
       }
-      const deliveryDir = path.dirname(vid.path);
-      const sizeMb = (vid.size / (1024 * 1024)).toFixed(1);
-      await safeReply(msg, `🤖 📤 *Preparando paquete completo para TikTok:* Portada 9:16 + Documento MP4 (${sizeMb} MB) + Hashtags...`, targetChat);
-      try {
-        await sendDeliveryPackage(targetChat, deliveryDir);
-      } catch (e) {
-        console.error('[WA-BOT] Error enviando paquete:', e.message);
-        await safeReply(msg, `🤖 ⚠️ Error enviando paquete: ${e.message}`, targetChat);
+      // Enviar en orden cronológico cuando pide varios (del anterior al más reciente)
+      const orderedVids = vids.length > 1 ? [...vids].reverse() : vids;
+      if (orderedVids.length > 1) {
+        await safeReply(
+          msg,
+          `🤖 📤 *Enviando los ${orderedVids.length} últimos paquetes aprobados* (Portada 9:16 + Documento MP4 sin compresión + Hashtags)...`,
+          targetChat
+        );
+      }
+      for (let i = 0; i < orderedVids.length; i++) {
+        const vid = orderedVids[i];
+        const deliveryDir = path.dirname(vid.path);
+        const sizeMb = (vid.size / (1024 * 1024)).toFixed(1);
+        const prefix = orderedVids.length > 1 ? `(${i + 1}/${orderedVids.length}) ` : '';
+        await safeReply(
+          msg,
+          `🤖 📤 *${prefix}Preparando paquete TikTok (\`${path.basename(deliveryDir)}\`):* Portada 9:16 + Documento MP4 (${sizeMb} MB) + Hashtags...`,
+          targetChat
+        );
+        try {
+          await sendDeliveryPackage(targetChat, deliveryDir);
+        } catch (e) {
+          console.error('[WA-BOT] Error enviando paquete:', e.message);
+          await safeReply(msg, `🤖 ⚠️ Error enviando \`${path.basename(deliveryDir)}\`: ${e.message}`, targetChat);
+        }
       }
       return;
     }
@@ -953,7 +912,7 @@ client.on('message_create', async (msg) => {
 
     // ACCIÓN 3: REPORTE DE FALLAS (!fallas / !errores)
     if (classified.intent === 'failure_report') {
-      const failureReport = getFailureReport();
+      const failureReport = getFailureReport(STATUS_FILE, path.join(os.homedir(), 'produccion_radar.log'));
       await safeReply(msg, failureReport, targetChat);
       return;
     }
@@ -976,25 +935,16 @@ client.on('message_create', async (msg) => {
 
     // ACCIÓN 6: DETENER PRODUCCIÓN Y VACIAR COLA (!parar / cancela lo que estés haciendo)
     if (classified.intent === 'stop') {
-      const clearedQueue = productionQueue.length;
-      productionQueue.length = 0;
+      const clearedQueue = productionQueue.requestStop();
       agyQueue.length = 0;
       if (activeAgyChild) {
         try { activeAgyChild.kill('SIGTERM'); } catch (e) {}
         activeAgyChild = null;
       }
-      if (activeProductionChild) {
-        try {
-          process.kill(-activeProductionChild.pid, 'SIGTERM');
-        } catch (e) {
-          try { activeProductionChild.kill('SIGTERM'); } catch (e2) {}
-        }
-        activeProductionChild = null;
-      }
-      exec('pkill -f "ejecutar_todo\\.py|pipeline_autonomo\\.py|flow_generator\\.py|ensamblador_final\\.py|render_batch\\.mjs" || true', async () => {
-        const extra = clearedQueue > 0 ? ` Se vaciaron ${clearedQueue} pedido(s) en cola.` : '';
-        await safeReply(msg, `🤖 🛑 Se detuvo cualquier producción o tarea en curso.${extra}`, targetChat);
-      });
+      const result = await controlTurn(stateDir, 'parar');
+      const detail = result === 'deteniendo' ? 'El turno de Radar recibió la orden de parada.' :
+        'Radar no tiene un turno activo registrado.';
+      await safeReply(msg, detail + ' Pedidos retirados de la cola: ' + clearedQueue + '.', targetChat);
       return;
     }
 
@@ -1021,14 +971,33 @@ client.on('message_create', async (msg) => {
     await safeReply(msg, '🤖 *Revisando en el servidor AWS...* ⏳', targetChat);
     agyQueue.push({ msg, targetChat, cleanBody: body, historySnapshot });
     runNextAgyTask();
-  } catch (globalErr) {
-    console.error('[WA-BOT CRITICAL HANDLER ERROR]:', globalErr);
-    try {
-      const fallbackTarget = (!msg.fromMe ? msg.from : msg.to) || ownerWid;
-      if (fallbackTarget) {
-        await trackAndSend(fallbackTarget, `🤖 ⚠️ Hubo una incidencia interna al procesar el mensaje: ${globalErr.message}`);
-      }
-    } catch (e) {}
+}
+
+const handling = new Map();
+function processMessage(msg) {
+  const id = serializedMessageId(msg.id);
+  if (!id) return Promise.reject(new Error('Mensaje pendiente sin identificador.'));
+  if (!handling.has(id)) {
+    const result = handleMessage(msg)
+      .then(() => processedMsgIds.add(id))
+      .catch(error => { throw new Error('Mensaje pendiente ' + id + ' · ' + error.message); })
+      .finally(() => handling.delete(id));
+    handling.set(id, result);
+  }
+  return handling.get(id);
+}
+
+client.on('message_create', async msg => {
+  try {
+    // Durante la reconexión, la cola recuperada establece el orden de los pedidos.
+    if (recoveringUnread && !['server_status', 'failure_report', 'project_condition'].includes(
+        classifyWhatsAppIntent(msg.body).intent)) {
+      // El manejador de ready registra los fallos. Conservar el mensaje recién llegado.
+      await recoveringUnread.catch(() => {});
+    }
+    await processMessage(msg);
+  } catch (error) {
+    console.error('[WA-BOT] Mensaje pendiente:', error.message);
   }
 });
 
@@ -1041,6 +1010,7 @@ app.use(express.json({ limit: '100mb' }));
 app.get('/status', (req, res) => {
   res.json({
     ready: isReady,
+    unreadRecovery,
     owner: ownerWid,
     bot: botWid,
     hasQR: !!currentQR,
@@ -1104,6 +1074,9 @@ app.post('/send-delivery', async (req, res) => {
   const cleanedPhone = phone ? String(phone).replace(/[^\d]/g, '') : '';
   const targetWid = cleanedPhone ? `${cleanedPhone}@c.us` : ownerWid;
 
+  if (req.body.expectedOwner && req.body.expectedOwner !== targetWid) {
+    return res.status(409).json({error: 'El titular actual difiere del destinatario del pedido.'});
+  }
   if (!targetWid) {
     return res.status(400).json({ error: 'No se especificó número y no hay dueño registrado.' });
   }

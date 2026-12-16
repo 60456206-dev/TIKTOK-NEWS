@@ -12,17 +12,23 @@ Ejecuta de principio a fin las 3 fases en el servidor AWS:
 
 import argparse
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
 from typing import Iterator, Optional
 
 sys.path.append(str(Path(__file__).parent))
+try:
+    from env_loader import load_radar_env
+    load_radar_env()
+except Exception:
+    pass
 from edutainment_researcher import register_used_topic
 from pipeline_autonomo import run_pipeline
 from ensamblador_final import assemble_final_video, get_latest_delivery_dir
@@ -33,6 +39,14 @@ LOCK_FILE = Path(os.environ.get("TIKTOK_RADAR_LOCK_FILE", "/tmp/tiktok_radar_pro
 
 class ProductionBusyError(RuntimeError):
     """Ya existe un proceso maestro de producción en ejecución."""
+
+
+class DeferredDesignError(RuntimeError):
+    """El cron retomará el diseño dentro del pedido que lo solicitó."""
+
+
+class PendingDeliveryError(RuntimeError):
+    """El paquete ya está certificado y su envío sigue pendiente."""
 
 
 class QualityControlError(RuntimeError):
@@ -105,6 +119,7 @@ def produce_single_genre(
     custom_topic: Optional[str] = None,
     content_mode: str = "auto",
     editorial_notes: Optional[str] = None,
+    job_progress=None,
 ) -> Path:
     started_ts = time.time()
     started_iso = datetime.now(timezone.utc).isoformat()
@@ -113,6 +128,8 @@ def produce_single_genre(
     write_production_status({
         "state": "running",
         "phase": "1/3 Investigación académica, guion contrastado y voz Puck",
+        "progress_pct": 6,
+        "step_detail": "Consultando literatura científica y redactando guion",
         "target": target_desc,
         "topic": custom_topic or "",
         "editorial_notes": editorial_notes or "",
@@ -134,8 +151,19 @@ def produce_single_genre(
             content_mode=content_mode,
             editorial_notes=editorial_notes,
             register_topic=False,
+            **({"on_directory": job_progress.remember} if job_progress else {}),
         )
         print("")
+
+    from whatsapp_monitor import delivery_lock
+    with delivery_lock(delivery_dir):
+        # Una reconstrucción necesita una nueva certificación antes de habilitar el envío.
+        (delivery_dir / "WHATSAPP_PENDIENTE").unlink(missing_ok=True)
+        progress_notice = delivery_dir / "WHATSAPP_AVISOS"
+        if send_whatsapp:
+            progress_notice.touch()
+        else:
+            progress_notice.unlink(missing_ok=True)
 
     meta_obj: dict = {}
     meta_path = delivery_dir / "metadata.json"
@@ -177,11 +205,55 @@ def produce_single_genre(
     write_production_status({
         "state": "running",
         "phase": "3/3 Renderizando planos originales, mezclando audio y verificando la entrega",
+        "progress_pct": 22,
+        "step_detail": "Iniciando diseño y montaje 3D de escenas originales",
         "title": active_title,
         "delivery_dir": str(delivery_dir),
     })
-    print("[FASE 3] Ejecutando Ensamblador Algorítmico NLE (Remotion + Vector HUD + Transiciones + Subtítulos Kinetic + Audio -14.0 LUFS)...")
-    final_mp4 = assemble_final_video(delivery_dir)
+    print("[FASE 3] Ejecutando Ensamblador Algorítmico NLE (Remotion + Vector HUD + Transiciones + Subtítulos Kinetic + Audio -14.8 LUFS)...")
+    from original_episode import TechnicalRejection, VisualCorrectionRequired
+    from reintento_diseno import DELAYS, MARKER, SceneDesignError, schedule
+    corrected = False
+    resumed = False
+    while True:
+        try:
+            final_mp4 = assemble_final_video(delivery_dir)
+            break
+        except TechnicalRejection as error:
+            write_production_status({
+                "state": "blocked_qc", "phase": "Entrega bloqueada por control de calidad",
+                "title": active_title, "delivery_dir": str(delivery_dir),
+                "qc_report": str(error.path), "qc_verdict": "FAIL", "qc_score": error.report.get("score"),
+                "last_error": str(error), "whatsapp_attachment_sent": False,
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+            })
+            raise QualityControlError(str(error)) from error
+        except VisualCorrectionRequired:
+            if corrected:
+                raise
+            corrected = True
+            write_production_status({"state": "running", "phase": "Aplicando ajustes de revisión visual",
+                                     "title": active_title, "delivery_dir": str(delivery_dir)})
+        except SceneDesignError as error:
+            if not meta_obj.get("serie"):
+                raise
+            if resumed or (delivery_dir / MARKER).exists():
+                if send_whatsapp:
+                    if job_progress:
+                        schedule(delivery_dir, error, send_whatsapp, pedido=job_progress.path.stem)
+                        attempts = json.loads((delivery_dir / MARKER).read_text())["intentos"]
+                        if attempts < len(DELAYS):
+                            raise DeferredDesignError(str(error)) from error
+                    else:
+                        schedule(delivery_dir, error, send_whatsapp)
+                raise
+            resumed = True
+            write_production_status({"state": "running", "phase": "Esperando para reanudar el diseño",
+                                     "step_detail": str(error), "delivery_dir": str(delivery_dir)})
+            time.sleep(90)
+    if job_progress:
+        job_progress.remember(final_mp4.parent)
+    design_marker = delivery_dir / MARKER
     delivery_dir = final_mp4.parent
     print(f"✅ VÍDEO COMPLETADO: {final_mp4}\n")
 
@@ -201,7 +273,7 @@ def produce_single_genre(
         raise QualityControlError(f"{delivery_dir.name} · QC {qc_summary['verdict']} · {reason}")
 
     print(f"✅ [QC] Auditoría final: {qc_summary['verdict']} (Score: {qc_summary['score']}/100)")
-    if not custom_dir and meta_obj.get("content_mode") == "edutainment_3d_npc":
+    if (not custom_dir or job_progress) and meta_obj.get("content_mode") == "edutainment_3d_npc":
         register_used_topic({
             "topic_id": meta_obj.get("topic_id") or "",
             "title": active_title,
@@ -210,19 +282,26 @@ def produce_single_genre(
             "link": meta_obj.get("url") or "",
         })
 
-    write_production_status({
-        "state": "running",
-        "phase": "Enviando paquete final (Portada 9:16 + MP4 documento) a WhatsApp",
-        "title": active_title,
-        "delivery_dir": str(delivery_dir),
-        "qc_verdict": qc_summary.get("verdict", ""),
-        "qc_score": qc_summary.get("score", 0),
-    })
+    if send_whatsapp:
+        write_production_status({
+            "state": "running",
+            "phase": "Enviando paquete final (Portada 9:16 + MP4 documento) a WhatsApp",
+            "progress_pct": 97,
+            "step_detail": "Subiendo Portada 9:16 y Documento MP4 sin compresión",
+            "eta_sec": 15,
+            "title": active_title,
+            "delivery_dir": str(delivery_dir),
+            "qc_verdict": qc_summary.get("verdict", ""),
+            "qc_score": qc_summary.get("score", 0),
+        })
 
     # Notificar y enviar a WhatsApp automáticamente (Portada 9:16 + Vídeo + Hashtags) o bloquear si QC falló
     pending = delivery_dir / "WHATSAPP_PENDIENTE"
     if send_whatsapp:
-        pending.touch()
+        from whatsapp_monitor import request_delivery
+        request_delivery(delivery_dir, job_progress)
+    progress_notice.unlink(missing_ok=True)
+    design_marker.unlink(missing_ok=True)
     attachment_sent = _dispatch_whatsapp_outcome(delivery_dir, send_whatsapp, qc_summary)
 
     maintenance_warning = ""
@@ -236,10 +315,13 @@ def produce_single_genre(
             maintenance_warning = f"No se completó la limpieza posterior al envío: {error}"
             print(f"[RETENCIÓN] {maintenance_warning}", file=sys.stderr)
     if send_whatsapp and not attachment_sent:
-        raise RuntimeError(f"El MP4 queda pendiente de envío en {delivery_dir.name}")
+        raise PendingDeliveryError(f"El MP4 queda pendiente de envío en {delivery_dir.name}")
     write_production_status({
         "state": "completed",
-        "phase": "Completado",
+        "phase": "Completado" if attachment_sent else "Máster certificado sin envío",
+        "progress_pct": 100,
+        "step_detail": "Vídeo certificado y entregado" if attachment_sent else "Envío omitido por --no-whatsapp",
+        "eta_sec": 0,
         "title": active_title,
         "delivery_dir": str(delivery_dir),
         "final_mp4": str(final_mp4),
@@ -255,7 +337,7 @@ def produce_single_genre(
     return final_mp4
 
 
-def main():
+def parse_production_args(argv=None):
     parser = argparse.ArgumentParser(description="Orquestador Maestro TikTok Radar 24/7")
     parser.add_argument("--skip-flow", action="store_true", help="Omitir generación en Flow y ensamblar directamente")
     parser.add_argument("--no-whatsapp", action="store_true", help="Omitir envío automático de paquete por WhatsApp")
@@ -279,14 +361,32 @@ def main():
     parser.add_argument("--rank", type=int, default=0, help="Posición del candidato fresco (0 = primero disponible)")
     parser.add_argument("--count", type=int, default=1, help="Número de vídeos a producir en serie")
     parser.add_argument("--all", action="store_true", help="Producir los 4 pilares automáticamente en lote")
-    args = parser.parse_args()
+    parser.add_argument("--retomar-diseno", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--pedido", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    args.control_turno = not args.no_lock
+    if args.pedido and (args.no_lock or not re.fullmatch(r"\d+-[0-9a-f-]{36}", args.pedido)):
+        parser.error("Pedido de cola inválido.")
+    if args.count < 1 or args.rank < 0:
+        parser.error("El número de vídeos debe ser positivo y la posición inicial, cero o mayor.")
+    if (args.all or args.count > 1) and args.dir:
+        parser.error("--dir reanuda una única entrega.")
+    if args.all and args.count != 1:
+        parser.error("Usa --all o --count para definir el lote.")
 
+    return args
+
+
+def main():
+    args = parse_production_args()
     try:
         _run_production(args)
     except QualityControlError:
         # El bloqueo ya quedó registrado y se gestionó su aviso dentro del cerrojo.
         raise
     except Exception as error:
+        if isinstance(error, ProductionBusyError) and (args.retomar_diseno or args.pedido):
+            return
         if not args.no_whatsapp:
             try:
                 from whatsapp_monitor import send_whatsapp
@@ -305,19 +405,93 @@ def main():
 
 def _run_production(args):
     with acquire_production_lock(enabled=not getattr(args, "no_lock", False), wait=getattr(args, "wait_for_lock", False)):
-        try:
-            _run_production_unlocked(args)
-        except QualityControlError:
-            raise
-        except Exception as error:
-            # El siguiente turno puede empezar en cuanto se suelte el cerrojo.
-            write_production_status({
-                "state": "failed",
-                "phase": "Detenido por incidencia",
-                "last_error": f"{type(error).__name__}: {error}",
-                "failed_at": datetime.now(timezone.utc).isoformat(),
-            })
-            raise
+        from control_turno import active_turn, state_directory
+        with active_turn(getattr(args, "pedido", None)) if getattr(args, "control_turno", False) else nullcontext():
+            if getattr(args, "retomar_diseno", False):
+                from reintento_diseno import claim, MARKER
+                from visual_originality import MASTER
+                from whatsapp_monitor import _reviewed_package_hashes, delivery_lock
+                folder = Path(args.dir).resolve()
+                if not (folder / MARKER).is_file():
+                    return
+                with delivery_lock(folder):
+                    pending = folder / "WHATSAPP_PENDIENTE"
+                    try:
+                        record = claim(folder, omit_delivery=args.no_whatsapp)
+                        if record is not None:
+                            args.no_whatsapp = not record["enviar"]
+                    finally:
+                        if args.no_whatsapp:
+                            pending.unlink(missing_ok=True)
+                            (folder / "WHATSAPP_AVISOS").unlink(missing_ok=True)
+                    if record is None:
+                        return
+                    if (folder / MASTER).is_file():
+                        if not _reviewed_package_hashes(folder):
+                            (folder / MARKER).rename((folder / MARKER).with_suffix(".revision"))
+                            raise ValueError("El máster existente requiere revisión antes de recuperar la entrega.")
+                        if record["enviar"]:
+                            pending.touch()
+                        (folder / MARKER).unlink()
+                        return
+            claimed = None
+            if getattr(args, "pedido", None):
+                waiting = state_directory() / "pedidos" / (args.pedido + ".json")
+                claimed = waiting.with_suffix(".en-curso")
+                from procesar_pedidos import OrderProgress
+                progress = OrderProgress(claimed)
+                if claimed.is_file() and claimed.with_suffix(".cancelacion").is_file():
+                    claimed.rename(claimed.with_suffix(".cancelado"))
+                    write_production_status({"state": "cancelled", "phase": "Pedido detenido a petición del titular",
+                                             "last_error": "Parada solicitada"})
+                    return
+                if waiting.is_file():
+                    record = json.loads(waiting.read_text(encoding="utf-8"))
+                    progress.data["target"] = record.get("targetChat")
+                    progress.save()
+                    try:
+                        waiting.rename(claimed)
+                    except FileNotFoundError:
+                        return  # !parar retiró el pedido antes de la reclamación.
+                elif not claimed.is_file():
+                    return
+                else:
+                    try:
+                        progress.load()
+                    except (FileNotFoundError, ValueError) as error:
+                        claimed.rename(claimed.with_suffix(".revision"))
+                        reason = f"El pedido {args.pedido} requiere conciliación del registro {progress.path.name}: {error}"
+                        write_production_status({"state": "failed", "phase": "Revisión del pedido",
+                                                 "last_error": reason, "failed_at": datetime.now(timezone.utc).isoformat()})
+                        raise ValueError(reason) from error
+                args.job_progress = progress
+            try:
+                _run_production_unlocked(args)
+                if claimed:
+                    claimed.rename(claimed.with_suffix(".completado"))
+            except DeferredDesignError as error:
+                write_production_status({"state": "deferred", "phase": "Diseño pendiente de reintento",
+                                         "last_error": str(error)})
+                return
+            except PendingDeliveryError as error:
+                write_production_status({"state": "failed", "phase": "Esperando acuses del paquete",
+                                         "last_error": str(error), "failed_at": datetime.now(timezone.utc).isoformat()})
+                raise
+            except QualityControlError:
+                if claimed:
+                    claimed.rename(claimed.with_suffix(".fallido"))
+                raise
+            except Exception as error:
+                if claimed:
+                    claimed.rename(claimed.with_suffix(".fallido"))
+                # El siguiente turno puede empezar en cuanto se suelte el cerrojo.
+                write_production_status({
+                    "state": "failed",
+                    "phase": "Detenido por incidencia",
+                    "last_error": f"{type(error).__name__}: {error}",
+                    "failed_at": datetime.now(timezone.utc).isoformat(),
+                })
+                raise
 
 
 def _run_production_unlocked(args):
@@ -347,57 +521,63 @@ def _run_production_unlocked(args):
             if args.mode == "news_25d"
             else ["E1_CIENCIA_CUERPO", "E2_HISTORIA_SUPERVIVENCIA", "E3_INGENIERIA_MENTE", "E4_ESPACIO_PARADOJAS"]
         )
-        completed = []
-        for g in genres:
-            print(f"======================================================================")
-            print(f"🎬 PRODUCIENDO PILAR DIARIO: {g}")
-            print(f"======================================================================\n")
-            mp4 = produce_single_genre(
-                g,
-                skip_flow=args.skip_flow,
-                send_whatsapp=not args.no_whatsapp,
-                content_mode=args.mode,
-            )
-            completed.append(mp4)
-        print("======================================================================")
-        print(f"🎉 LOS 4 VÍDEOS DIARIOS HAN SIDO COMPLETADOS:")
-        for c in completed:
-            print(f"  • {c}")
-        print("======================================================================")
-    elif args.count > 1 and (args.genre or args.mode != "news_25d"):
-        target_genre = genre_map.get(args.genre, args.genre) if args.genre else None
-        print(f"🎬 PRODUCIENDO SERIE DE {args.count} VÍDEOS PARA {target_genre or 'AUTO EDUTAINMENT 3D'}")
-        completed = []
-        for r in range(args.count):
-            print(f"\n>>> INICIANDO VÍDEO #{r+1} (RANK {r}) <<<")
-            mp4 = produce_single_genre(
-                target_genre,
-                skip_flow=args.skip_flow,
-                rank_index=r,
-                send_whatsapp=not args.no_whatsapp,
-                content_mode=args.mode,
-            )
-            completed.append(mp4)
-        print("======================================================================")
-        print(f"🎉 SERIE DE {args.count} VÍDEOS COMPLETADA CON ÉXITO:")
-        for c in completed:
-            print(f"  • {c}")
-        print("======================================================================")
+        turns = [(genre, args.rank) for genre in genres]
     else:
-        target_genre = genre_map.get(args.genre, args.genre) if args.genre else None
-        final_mp4 = produce_single_genre(
-            target_genre,
-            skip_flow=args.skip_flow,
-            custom_dir=args.dir,
-            rank_index=args.rank,
-            send_whatsapp=not args.no_whatsapp,
-            custom_topic=args.topic,
-            content_mode=args.mode,
-            editorial_notes=getattr(args, "editorial_notes", None),
-        )
-        print("======================================================================")
-        print(f"🎉 PRODUCCIÓN FINALIZADA CON ÉXITO: {final_mp4}")
-        print("======================================================================")
+        genre = genre_map.get(args.genre, args.genre) if args.genre else None
+        turns = [(genre, args.rank + offset) for offset in range(args.count)]
+
+    progress = getattr(args, "job_progress", None)
+    finished = len(progress.data["completed"]) if progress else 0
+    for genre, rank in turns[finished:]:
+        current_folder = progress.data["folder"] if progress else None
+        master = None
+        if current_folder:
+            from visual_originality import MASTER
+            folder = Path(current_folder)
+            if (folder / MASTER).is_file():
+                master = _resume_certified_order(folder, not args.no_whatsapp, progress)
+            elif not (folder / "metadata.json").is_file():
+                # El corte fue durante la primera fase, antes de poder iniciar ningún render.
+                current_folder = None
+            else:
+                from reintento_diseno import MARKER, claim
+                if (folder / MARKER).is_file() and not claim(folder):
+                    if progress.waiting_for_design():
+                        raise DeferredDesignError("El reintento de diseño sigue programado.")
+                    raise ValueError(f"El pedido agotó los reintentos de diseño en {folder.name}.")
+        if master is None:
+            master = produce_single_genre(
+                genre, skip_flow=args.skip_flow, custom_dir=current_folder or args.dir, rank_index=rank,
+                send_whatsapp=not args.no_whatsapp, custom_topic=args.topic, content_mode=args.mode,
+                editorial_notes=getattr(args, "editorial_notes", None),
+                **({"job_progress": progress} if progress else {}),
+            )
+        if progress:
+            progress.complete(master)
+        print(f"Producción completada: {master}")
+
+
+def _resume_certified_order(folder, send, progress):
+    from visual_originality import MASTER
+    from whatsapp_monitor import _reviewed_package_hashes, confirms_saved_delivery, send_whatsapp_delivery, request_delivery
+    master = folder / MASTER
+    delivered = send and confirms_saved_delivery(folder, target=progress.data.get("target"))
+    if not delivered:
+        if not _reviewed_package_hashes(folder):
+            reason = f"El máster del pedido requiere revisión en {folder.name}."
+            write_production_status({"state": "blocked_qc", "phase": "Revisión del máster recuperado",
+                                     "delivery_dir": str(folder), "last_error": reason})
+            raise QualityControlError(reason)
+        if send:
+            request_delivery(folder, progress)
+            if not send_whatsapp_delivery(folder):
+                raise PendingDeliveryError(f"El MP4 queda pendiente de envío en {folder.name}")
+    (folder / "WHATSAPP_PENDIENTE").unlink(missing_ok=True)
+    (folder / "WHATSAPP_AVISOS").unlink(missing_ok=True)
+    write_production_status({"state": "completed", "phase": "Pedido recuperado", "progress_pct": 100,
+                             "delivery_dir": str(folder), "final_mp4": str(master), "last_error": "",
+                             "completed_at": datetime.now(timezone.utc).isoformat(), "whatsapp_attachment_sent": send})
+    return master
 
 
 if __name__ == "__main__":

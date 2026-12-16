@@ -12,6 +12,8 @@ import base64
 import concurrent.futures
 import difflib
 import fcntl
+import gc
+import hashlib
 import io
 import json
 import math
@@ -120,6 +122,24 @@ def _clear_stale_boundaries(output_path: Path) -> None:
         (output_path.parent / name).unlink(missing_ok=True)
 
 
+VOICE_PROFILE = "PERFIL_LOCUCION.json"
+
+
+def write_voice_profile(path, data):
+    data = {**data, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    path.with_name(VOICE_PROFILE).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def read_voice_profile(path):
+    profile_path = path.with_name(VOICE_PROFILE)
+    if not profile_path.is_file():
+        return {}
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    if profile["sha256"] != hashlib.sha256(path.read_bytes()).hexdigest():
+        raise ValueError("El perfil de locución corresponde a otra toma.")
+    return profile
+
+
 def _publish_voice_take(take: Path, destination: Path) -> None:
     """Instala la toma y sus marcas, incluso si dos síntesis terminan a la vez."""
     directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -127,8 +147,9 @@ def _publish_voice_take(take: Path, destination: Path) -> None:
         fcntl.flock(directory, fcntl.LOCK_EX)
         # Una interrupción puede dejar marcas por reconstruir, nunca las de la voz anterior.
         _clear_stale_boundaries(destination)
+        destination.with_name(VOICE_PROFILE).unlink(missing_ok=True)
         take.replace(destination)
-        for name in BOUNDARY_FILES:
+        for name in (*BOUNDARY_FILES, VOICE_PROFILE):
             marks = take.parent / name
             if marks.is_file():
                 marks.replace(destination.parent / name)
@@ -519,6 +540,31 @@ def _finalize_voice_audio(raw_wav: bytes, output_path: Path) -> None:
         tmp_wav.unlink(missing_ok=True)
 
 
+def _match_narration_gain(greeting: Path, narration: Path) -> float:
+    """Acercar la intensidad de ambas tomas sin desplazar marcas ni saturar picos."""
+    import numpy as np
+
+    def levels(path):
+        raw = subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path),
+            "-map", "0:a:0", "-ar", "48000", "-ac", "1", "-f", "f32le", "-",
+        ], check=True, stdout=subprocess.PIPE, timeout=90).stdout
+        samples = np.frombuffer(raw, dtype="<f4")
+        # Comparar ventanas de voz activa en los dos lados del empalme.
+        count = min(samples.size // 2400, 160)
+        if not count or not np.isfinite(samples).all():
+            raise ValueError("La toma de Karlo carece de muestras válidas.")
+        rms = np.sqrt(np.mean(samples[:2400*count].reshape(count,2400)**2, axis=1))
+        voiced = rms[rms > .003]
+        if not voiced.size:
+            raise ValueError("La toma de Karlo empieza sin voz audible.")
+        return float(np.percentile(voiced,75)), float(np.max(np.abs(samples)))
+
+    reference,_ = levels(greeting)
+    level,peak = levels(narration)
+    return round(min(.94/peak, max(.71,min(1.41,.92*reference/level))),5)
+
+
 def generate_presented_speech(script: str, output_path: Path, **voice_options) -> float:
     """Monta la toma revisada de Puck y traslada las marcas originales del cuerpo del episodio."""
     intro = "Soy Karlo."
@@ -532,13 +578,24 @@ def generate_presented_speech(script: str, output_path: Path, **voice_options) -
         body_dir = work / "cuerpo"
         body_dir.mkdir()
         narration = body_dir / "locucion.wav"
-        generate_speech(body, narration, **voice_options)
+        style = voice_options.get("style") or DEFAULT_PERUVIAN_COLLOQUIAL_STYLE
+        style += (
+            " Empieza con curiosidad, como continuación de tu saludo. Cuenta la demostración a una sola persona. "
+            "Haz una breve pausa antes del hallazgo y baja ligeramente el tono al explicar la causa. "
+            "Destaca solo una palabra por idea. Lee cada cifra y su unidad juntas y cierra con calma. "
+            "Respeta el texto literalmente, sin añadir otro saludo ni leer las indicaciones."
+        )
+        generate_speech(body, narration, **{**voice_options, "style": style, "voice_gemini": "Puck", "require_gemini": True})
+        body_profile = read_voice_profile(narration)
+        if body_profile.get("body") != {"provider": "gemini", "voice": "Puck"}:
+            raise ValueError("No se acreditó una toma de Puck para el cuerpo de Karlo.")
+        gain = _match_narration_gain(greeting, narration)
         offset = probe_duration(greeting) + .12
         mixed = work / output_path.name
         layout = "stereo" if output_path.suffix.lower() == ".wav" else "mono"
         audio_filter = (f"[0:a]aresample=48000,aformat=channel_layouts={layout},volume=0.92,"
                         "afade=t=out:st=1.04:d=0.020,apad=pad_dur=0.12[a];"
-                        f"[1:a]aresample=48000,aformat=channel_layouts={layout}[b];"
+                        f"[1:a]aresample=48000,aformat=channel_layouts={layout},volume={gain},afade=t=in:d=0.006[b];"
                         "[a][b]concat=n=2:v=0:a=1")
         subprocess.run(["ffmpeg","-nostdin","-v","error","-i",str(greeting),"-i",str(narration),
                         "-filter_complex",audio_filter,"-b:a","256k",str(mixed)],check=True)
@@ -563,6 +620,8 @@ def generate_presented_speech(script: str, output_path: Path, **voice_options) -
         for filename, rows in (("WORD_BOUNDARIES.json", shifted), ("SENTENCE_BOUNDARIES.json", sentences)):
             (work/filename).write_text(json.dumps(rows,ensure_ascii=False),encoding="utf-8")
         duration = _verified_voice_duration(mixed)
+        write_voice_profile(mixed, {**body_profile, "narration_gain": gain, "greeting": {"provider": "gemini", "voice": "Puck",
+                                         "sha256": hashlib.sha256(greeting.read_bytes()).hexdigest()}})
         _publish_voice_take(mixed, output_path)
         return duration
 
@@ -960,6 +1019,8 @@ def extract_word_boundaries_whisper(
     except ImportError:
         return None
 
+    model = None
+    segments = None
     try:
         model_size = os.getenv("WHISPER_MODEL_SIZE", "base")
         model = WhisperModel(model_size, device="cpu", compute_type="int8")
@@ -1030,6 +1091,11 @@ def extract_word_boundaries_whisper(
             return wb_path
     except Exception as e:
         print(f"[AUDIO-TTS] Aviso Whisper word_timestamps omitido: {e}", flush=True)
+    finally:
+        segments = None
+        if model is not None:
+            del model
+            gc.collect()
     return None
 
 
@@ -1404,6 +1470,7 @@ def generate_speech(
     prefer_edge: Optional[bool] = None,
     rate_edge: Optional[str] = None,
     pitch_edge: Optional[str] = None,
+    *, require_gemini: bool = False,
 ) -> float:
     """Genera locución hiperhumana (ElevenLabs si está activado y hay clave, Gemini TTS por defecto y fallback Edge-TTS)."""
     loc_cfg = load_locucion_config()
@@ -1422,17 +1489,22 @@ def generate_speech(
         ))
 
     gemini = partial(generate_speech_gemini, text, voice=gem_voice, style=resolved_style)
-    providers = [edge, gemini] if use_edge_first else [gemini, edge]
-    el_enabled = motor == "elevenlabs" or bool(loc_cfg.get("elevenlabs_enabled", False))
-    if el_enabled and os.getenv("ELEVENLABS_API_KEY", "").strip():
-        providers.insert(0, partial(
-            generate_speech_elevenlabs, text,
-            voice_id=str(loc_cfg.get("elevenlabs_voice_id", "pNInz6obpgDQGcFmaJgB")),
-            model_id=str(loc_cfg.get("elevenlabs_model_id", "eleven_multilingual_v2")),
-        ))
+    providers = [("gemini", gem_voice, gemini), ("edge_tts", edge_voice, edge)]
+    if require_gemini:
+        providers = providers[:1]
+    else:
+        if use_edge_first:
+            providers.reverse()
+        el_enabled = motor == "elevenlabs" or bool(loc_cfg.get("elevenlabs_enabled", False))
+        if el_enabled and os.getenv("ELEVENLABS_API_KEY", "").strip():
+            voice_id = str(loc_cfg.get("elevenlabs_voice_id", "pNInz6obpgDQGcFmaJgB"))
+            providers.insert(0, ("elevenlabs", voice_id, partial(
+                generate_speech_elevenlabs, text, voice_id=voice_id,
+                model_id=str(loc_cfg.get("elevenlabs_model_id", "eleven_multilingual_v2")),
+            )))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    for synthesize in providers:
+    for provider, voice, synthesize in providers:
         with tempfile.TemporaryDirectory(prefix=".locucion-", dir=output_path.parent) as folder:
             take = Path(folder) / output_path.name
             if not synthesize(take):
@@ -1445,8 +1517,11 @@ def generate_speech(
                 extract_word_boundaries_whisper(take, script=text)
             if not words.is_file():
                 extract_word_boundaries_acoustic(take, text)
+            write_voice_profile(take, {"body": {"provider": provider, "voice": voice}})
             _publish_voice_take(take, output_path)
             return duration
+    if require_gemini:
+        raise RuntimeError("No se pudo generar la locución de Karlo con Gemini Puck. Reintentar la toma.")
     raise RuntimeError("Ningún proveedor pudo generar una locución válida para este guion.")
 
 

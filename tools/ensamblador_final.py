@@ -38,7 +38,8 @@ _tools_dir = str(Path(__file__).resolve().parent)
 if _tools_dir not in sys.path:
     sys.path.insert(0, _tools_dir)
 
-from media_timing import probe_duration
+from media_timing import flow_video_duration, probe_duration
+from caption_timing import distribute_words, read_marks
 
 try:
     import pysubs2
@@ -169,35 +170,23 @@ def extract_acoustic_speech_blocks(
     Extrae los bloques de voz activa y silencios reales del archivo de locución mediante FFmpeg silencedetect.
     Garantiza que ningún subtítulo flote o se desfase durante pausas dramáticas de la voz.
     """
-    if not audio_path.exists():
-        return [(0.10, max(0.10, total_duration - 0.20))]
-
-    try:
-        cmd = [
-            "ffmpeg", "-y", "-i", str(audio_path),
-            "-af", f"silencedetect=noise={noise_db}:d={min_silence}",
-            "-f", "null", "-"
-        ]
-        res = subprocess.run(cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
-        s_starts = [float(x) for x in re.findall(r"silence_start:\s*([0-9.]+)", res.stderr)]
-        s_ends = [float(x) for x in re.findall(r"silence_end:\s*([0-9.]+)", res.stderr)]
-
-        if not s_starts:
-            return [(0.10, max(0.10, total_duration - 0.20))]
-
-        blocks: List[Tuple[float, float]] = []
-        cur = 0.10
-        for ss, se in zip(s_starts, s_ends):
-            if ss > cur + 0.15:
-                blocks.append((round(cur, 2), round(ss, 2)))
-            cur = se
-        if cur < total_duration - 0.20:
-            blocks.append((round(cur, 2), round(total_duration - 0.10, 2)))
-
-        return blocks if blocks else [(0.10, max(0.10, total_duration - 0.20))]
-    except Exception as e:
-        log(f"Aviso en análisis acústico de pausas: {e}. Usando fallback estándar.")
-        return [(0.10, max(0.10, total_duration - 0.20))]
+    cmd = [
+        "ffmpeg", "-nostdin", "-nostats", "-xerror", "-i", str(audio_path),
+        "-map", "0:a:0", "-af", f"silencedetect=noise={noise_db}:d={min_silence}",
+        "-f", "null", "-",
+    ]
+    res = subprocess.run(cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, check=True)
+    starts = [float(x) for x in re.findall(r"silence_start:\s*([-0-9.]+)", res.stderr)]
+    ends = [float(x) for x in re.findall(r"silence_end:\s*([-0-9.]+)", res.stderr)]
+    blocks = []
+    cur = 0.
+    for index, start in enumerate(starts):
+        if start > cur + .04:
+            blocks.append((cur, start))
+        cur = ends[index] if index < len(ends) else total_duration
+    if cur < total_duration - .04:
+        blocks.append((cur, total_duration))
+    return blocks
 
 
 _PROCLITIC_FUNCTION_WORDS = {
@@ -263,6 +252,97 @@ def _chunk_speech_weight(chunk_words: List[str]) -> float:
         elif tail.endswith((",", ";", ":")):
             base += 2.8
     return max(1.0, base)
+
+
+def _caption_words(script, duration, voice_audio, word_file, sentence_file, max_words):
+    if voice_audio:
+        word_file = word_file or voice_audio.parent / "WORD_BOUNDARIES.json"
+        sentence_file = sentence_file or voice_audio.parent / "SENTENCE_BOUNDARIES.json"
+    spans, reason = read_marks(script, duration, word_file, sentence_file)
+    if spans:
+        return [item for start, end, words in spans for item in distribute_words(words, start, end)]
+    if not voice_audio and reason:
+        raise ValueError(reason)
+    # Los llamantes de previsualización pueden solicitar una maqueta sin audio.
+    blocks = extract_acoustic_speech_blocks(voice_audio, duration) if voice_audio else [(0, duration)]
+    if not blocks:
+        raise ValueError(f"No se pudo alinear el guion con la locución. {reason or 'Pista silenciosa.'}")
+    chunks = _split_words_into_chunks(script.split(), max_words)
+    weights = [_chunk_speech_weight(chunk) for chunk in chunks]
+    unit = sum(end - start for start, end in blocks) / sum(weights)
+    assigned = [[] for _ in blocks]
+    pos = 0.
+    block = 0
+    boundary = blocks[0][1] - blocks[0][0]
+    for chunk, weight in zip(chunks, weights):
+        midpoint = pos + .5 * weight * unit
+        while midpoint > boundary and block < len(blocks) - 1:
+            block += 1
+            boundary += blocks[block][1] - blocks[block][0]
+        assigned[block].extend(chunk)
+        pos += weight * unit
+    return [item for (start, end), words in zip(blocks, assigned) if words
+            for item in distribute_words(words, start, end)]
+
+
+def _caption_font():
+    from PIL import ImageFont
+    try:
+        font = subprocess.check_output(
+            ["fc-match", "-f", "%{file}", "Montserrat Black:style=Bold"], text=True, timeout=5)
+        return ImageFont.truetype(font, 78)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _caption_lines(chunks, timeline):
+    """Medir la línea con espacio para la expansión, el borde y la barra lateral."""
+    font = _caption_font()
+    available = (1080 - 65 - 170 - 18) / 1.06
+
+    def width(tokens):
+        text = " ".join(tokens).upper()
+        return (font.getlength(text) if font else 64*len(text)) + 1.2*len(text)
+
+    cursor = 0
+    for chunk in chunks:
+        stop = cursor + len(chunk)
+        while cursor < stop:
+            end = stop
+            for i in range(cursor+1,stop):
+                if timeline[i]["start"] - timeline[i-1]["end"] >= .32:
+                    end = i
+                    break
+            # Antes de comprimir, buscar un corte natural sin destellos breves.
+            words = [row["text"] for row in timeline[cursor:end]]
+            if width(words) > available:
+                splits = [i for i in range(cursor+1,end)
+                          if timeline[i-1]["end"] - timeline[cursor]["start"] >= .30
+                          and timeline[end-1]["end"] - timeline[i]["start"] >= .30
+                          and not _is_proclitic_word(timeline[i-1]["text"])]
+                if splits:
+                    end = min(splits, key=lambda i:max(width(words[:i-cursor]),width(words[i-cursor:])))
+                    words = words[:end-cursor]
+            scale = min(1.,available/max(1.,width(words)))
+            yield timeline[cursor:end], max(1,math.floor(78*scale))
+            cursor = end
+
+
+def _timed_ass_line(rows, font_size):
+    """Resaltar cada palabra a su entrada sin duplicar el texto en el archivo."""
+    start = rows[0]["start"]
+    header = (rf"{{\fs{font_size}\fscx94\fscy94\t(0,60,\fscx106\fscy106)"
+              r"\t(60,145,\fscx100\fscy100)}")
+    colors = {"yellow":"0000EAFF", "cyan":"00FFFF00", "white":"00FFFFFF"}
+    tones = classify_word_tones([r["text"] for r in rows])
+    parts = []
+    for row,tone in zip(rows,tones):
+        ms = max(0,round((row["start"]-start)*1000))
+        color = colors[tone]
+        tag = (rf"{{\c&H00D2D2D2&\t({ms},{ms+45},\c&H{color}&)}}" if ms
+               else rf"{{\c&H{color}&}}")
+        parts.append(tag + row["text"].upper())
+    return header + " ".join(parts)
 
 
 def generate_kinetic_ass(
@@ -334,117 +414,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
     events = []
-    timed_chunks: List[Tuple[float, float, List[str]]] = []
-
-    # 1A. Intentar alineación exacta palabra a palabra si existe WORD_BOUNDARIES.json
-    if word_boundaries_file and word_boundaries_file.exists() and word_boundaries_file.stat().st_size > 10:
-        try:
-            w_data = json.loads(word_boundaries_file.read_text(encoding="utf-8"))
-            valid_words = [
-                w for w in w_data
-                if isinstance(w, dict) and str(w.get("text", "")).strip() and float(w.get("end", 0)) >= float(w.get("start", 0))
-            ]
-            if len(valid_words) >= max(2, int(len(words) * 0.65)):
-                log(f"Alineando subtítulos palabra a palabra ({len(valid_words)} marcas reales)...")
-                w_chunks = _split_words_into_chunks([str(w["text"]).strip() for w in valid_words])
-                cursor = 0
-                for wc in w_chunks:
-                    span = valid_words[cursor:cursor + len(wc)]
-                    cursor += len(wc)
-                    c_start = max(0.0, float(span[0]["start"]))
-                    c_end = min(total_duration, max(c_start + 0.16, float(span[-1]["end"])))
-                    timed_chunks.append((c_start, c_end, wc))
-        except Exception as e:
-            log(f"Aviso leyendo marcas palabra a palabra: {e}")
-
-    # 1B. Si no hubo word boundaries, alinear por oración usando SENTENCE_BOUNDARIES.json + peso por puntuación
-    if not timed_chunks and sentence_boundaries_file and sentence_boundaries_file.exists() and sentence_boundaries_file.stat().st_size > 10:
-        try:
-            s_data = json.loads(sentence_boundaries_file.read_text(encoding="utf-8"))
-            sent_entries = [
-                s for s in s_data
-                if isinstance(s, dict) and s.get("text", "").strip() and float(s.get("end", 0)) > float(s.get("start", 0))
-            ]
-            total_sent_words = sum(len(s["text"].split()) for s in sent_entries)
-            if sent_entries and total_sent_words >= max(2, int(len(words) * 0.6)):
-                log(f"Alineando subtítulos exactamente por oración con {len(sent_entries)} marcas TTS...")
-                for s in sent_entries:
-                    s_start = max(0.0, float(s["start"]))
-                    s_end = min(total_duration, max(s_start + 0.15, float(s["end"])))
-                    s_chunks = _split_words_into_chunks(s["text"].split())
-                    if not s_chunks:
-                        continue
-                    s_weights = [_chunk_speech_weight(c) for c in s_chunks]
-                    s_total_w = max(1.0, sum(s_weights))
-                    cur_t = s_start
-                    win = s_end - s_start
-                    for c, w in zip(s_chunks, s_weights):
-                        c_dur = (w / s_total_w) * win
-                        c_end = min(s_end, cur_t + max(0.18, c_dur))
-                        timed_chunks.append((cur_t, c_end, c))
-                        cur_t = c_end
-        except Exception as e:
-            log(f"Aviso leyendo marcas por oración TTS: {e}")
-
-    # 2. Fallback acústico (silencedetect) si no hubo marcas por oración válidas
-    if not timed_chunks:
-        blocks: List[Tuple[float, float]] = []
-        if voice_audio and voice_audio.exists():
-            log("Extrayendo pausas acústicas del audio con FFmpeg silencedetect para sincronización de subtítulos...")
-            blocks = extract_acoustic_speech_blocks(voice_audio, total_duration)
-        merged_blocks: List[Tuple[float, float]] = []
-        for bs, be in blocks:
-            if be <= bs + 0.08:
-                continue
-            if merged_blocks and (bs - merged_blocks[-1][1] < 0.28 or (merged_blocks[-1][1] - merged_blocks[-1][0]) < 0.45):
-                merged_blocks[-1] = (merged_blocks[-1][0], max(merged_blocks[-1][1], be))
-            else:
-                merged_blocks.append((bs, be))
-        blocks = merged_blocks if merged_blocks else [(0.10, max(10.0, total_duration - 0.25))]
-
-        total_speech_time = sum(max(0.1, e - s) for s, e in blocks)
-        weights = [_chunk_speech_weight(c) for c in chunks]
-        total_weight = max(1.0, sum(weights))
-
-        def speech_time_to_block_idx(st: float) -> int:
-            acc = 0.0
-            for idx, (bs, be) in enumerate(blocks):
-                bdur = max(0.01, be - bs)
-                if acc + bdur >= st or idx == len(blocks) - 1:
-                    return idx
-                acc += bdur
-            return len(blocks) - 1
-
-        # Asignar cada ráfaga al bloque que contiene su centro ponderado para evitar recortes de 1 frame en bordes
-        chunks_by_block: Dict[int, List[Tuple[List[str], float]]] = {i: [] for i in range(len(blocks))}
-        cum = 0.0
-        for c, w in zip(chunks, weights):
-            st_mid = ((cum + 0.5 * w) / total_weight) * total_speech_time
-            b_idx = speech_time_to_block_idx(st_mid)
-            chunks_by_block[b_idx].append((c, w))
-            cum += w
-
-        for b_idx, (bs, be) in enumerate(blocks):
-            b_items = chunks_by_block.get(b_idx) or []
-            if not b_items:
-                continue
-            b_total_w = max(1.0, sum(w for _, w in b_items))
-            b_win = max(0.38 * len(b_items), be - bs)
-            cur_t = bs
-            for item_idx, (c, w) in enumerate(b_items):
-                c_dur = (w / b_total_w) * (be - bs)
-                if item_idx == len(b_items) - 1:
-                    c_end = max(cur_t + 0.38, be)
-                else:
-                    c_end = cur_t + max(0.32, c_dur)
-                c_end = min(total_duration, c_end)
-                timed_chunks.append((cur_t, max(cur_t + 0.25, c_end), c))
-                cur_t = c_end
-
-    for real_start, real_end, c in timed_chunks:
-        styled_text = colorize_words_ass(c)
-        anim_tag = r"{\fscx82\fscy82\t(0,60,\fscx112\fscy112)\t(60,130,\fscx100\fscy100)}"
-        full_text = f"{anim_tag}{styled_text}"
+    timeline = _caption_words(script, total_duration, voice_audio, word_boundaries_file, sentence_boundaries_file, 3)
+    for rows,font_size in _caption_lines(chunks, timeline):
+        real_start,real_end = rows[0]["start"],rows[-1]["end"]
+        full_text = _timed_ass_line(rows, font_size)
         events.append(
             f"Dialogue: 1,{format_ass_time(real_start)},{format_ass_time(real_end)},CapCutBouncing,,0,0,0,,{full_text}"
         )
@@ -484,122 +457,23 @@ def build_kinetic_caption_bursts(
     if not chunks:
         return []
 
-    if word_boundaries_file is None and voice_audio is not None:
-        cand_wb = voice_audio.parent / "WORD_BOUNDARIES.json"
-        if cand_wb.exists():
-            word_boundaries_file = cand_wb
-
-    bursts: List[Dict[str, Any]] = []
-
-    # 1. Exactitud palabra a palabra desde WORD_BOUNDARIES.json
-    if word_boundaries_file and word_boundaries_file.exists() and word_boundaries_file.stat().st_size > 10:
-        try:
-            w_data = json.loads(word_boundaries_file.read_text(encoding="utf-8"))
-            valid_words = [
-                w for w in w_data
-                if isinstance(w, dict) and str(w.get("text", "")).strip() and float(w.get("end", 0)) >= float(w.get("start", 0))
-            ]
-            if len(valid_words) >= max(2, int(len(words) * 0.65)):
-                w_chunks = _split_words_into_chunks(
-                    [str(w["text"]).strip() for w in valid_words],
-                    max_words=max_words_per_burst,
-                )
-                cursor = 0
-                for wc in w_chunks:
-                    span = valid_words[cursor:cursor + len(wc)]
-                    cursor += len(wc)
-                    raw_st = max(0.0, float(span[0]["start"]) - 0.02)
-                    raw_en = min(total_duration, max(raw_st + 0.14, float(span[-1]["end"]) + 0.05))
-                    tones = classify_word_tones(wc)
-                    word_tokens = [
-                        {
-                            "text": str(w_item["text"]).strip().upper(),
-                            "startSec": round(max(0.0, float(w_item["start"])), 3),
-                            "endSec": round(max(float(w_item["start"]) + 0.05, float(w_item["end"])), 3),
-                            "tone": tone,
-                        }
-                        for w_item, tone in zip(span, tones)
-                    ]
-                    bursts.append({"startSec": round(raw_st, 3), "endSec": round(raw_en, 3), "words": word_tokens})
-                if bursts:
-                    # Evitar solapes y puentear micro-huecos (<0.10s) dentro de una misma frase sin invadir pausas respiratorias reales
-                    for i in range(len(bursts) - 1):
-                        nxt_st = bursts[i + 1]["startSec"]
-                        last_tok_txt = bursts[i]["words"][-1]["text"] if bursts[i]["words"] else ""
-                        ends_punct = last_tok_txt.endswith((".", "?", "!", ":", ",", ";", "…"))
-                        gap = nxt_st - bursts[i]["endSec"]
-                        if bursts[i]["endSec"] > nxt_st:
-                            bursts[i]["endSec"] = nxt_st
-                        elif 0.0 < gap <= 0.10 and not ends_punct:
-                            bursts[i]["endSec"] = nxt_st
-                    return bursts
-        except Exception:
-            bursts = []
-
-    # 2. Fallback desde SENTENCE_BOUNDARIES.json o bloques acústicos
-    timed_chunks: List[Tuple[float, float, List[str]]] = []
-    if sentence_boundaries_file and sentence_boundaries_file.exists() and sentence_boundaries_file.stat().st_size > 10:
-        try:
-            s_data = json.loads(sentence_boundaries_file.read_text(encoding="utf-8"))
-            sent_entries = [
-                s for s in s_data
-                if isinstance(s, dict) and s.get("text", "").strip() and float(s.get("end", 0)) > float(s.get("start", 0))
-            ]
-            total_sent_words = sum(len(s["text"].split()) for s in sent_entries)
-            if sent_entries and total_sent_words >= max(2, int(len(words) * 0.6)):
-                for s in sent_entries:
-                    s_start = max(0.0, float(s["start"]))
-                    s_end = min(total_duration, max(s_start + 0.15, float(s["end"])))
-                    s_chunks = _split_words_into_chunks(s["text"].split())
-                    if not s_chunks:
-                        continue
-                    s_weights = [_chunk_speech_weight(c) for c in s_chunks]
-                    s_total_w = max(1.0, sum(s_weights))
-                    cur_t = s_start
-                    win = s_end - s_start
-                    for c, w in zip(s_chunks, s_weights):
-                        c_dur = (w / s_total_w) * win
-                        c_end = min(s_end, cur_t + max(0.28, c_dur))
-                        timed_chunks.append((cur_t, c_end, c))
-                        cur_t = c_end
-        except Exception:
-            timed_chunks = []
-
-    if not timed_chunks:
-        blocks = (
-            extract_acoustic_speech_blocks(voice_audio, total_duration)
-            if (voice_audio and voice_audio.exists())
-            else [(0.10, max(1.0, total_duration - 0.20))]
-        )
-        usable_start = blocks[0][0] if blocks else 0.10
-        usable_end = blocks[-1][1] if blocks else max(1.0, total_duration - 0.20)
-        weights = [_chunk_speech_weight(c) for c in chunks]
-        tot_w = max(1.0, sum(weights))
-        cur_t = usable_start
-        span_dur = max(0.5, usable_end - usable_start)
-        for c, w in zip(chunks, weights):
-            c_dur = max(0.30, (w / tot_w) * span_dur)
-            c_end = min(total_duration, cur_t + c_dur)
-            timed_chunks.append((cur_t, c_end, c))
-            cur_t = c_end
-
-    for r_start, r_end, c_words in timed_chunks:
-        tones = classify_word_tones(c_words)
-        w_dur = max(0.06, (r_end - r_start) / max(1, len(c_words)))
-        word_tokens = [
-            {
-                "text": cw.upper(),
-                "startSec": round(r_start + idx * w_dur, 3),
-                "endSec": round(r_start + (idx + 1) * w_dur, 3),
-                "tone": tone,
-            }
-            for idx, (cw, tone) in enumerate(zip(c_words, tones))
-        ]
-        bursts.append({
-            "startSec": round(r_start, 3),
-            "endSec": round(max(r_start + 0.25, r_end), 3),
-            "words": word_tokens,
-        })
+    timeline = _caption_words(script, total_duration, voice_audio, word_boundaries_file,
+                              sentence_boundaries_file, max_words_per_burst)
+    bursts = []
+    cursor = 0
+    for chunk in chunks:
+        span = timeline[cursor:cursor + len(chunk)]
+        cursor += len(chunk)
+        tokens = [{"text": word["text"].upper(), "startSec": round(word["start"], 3),
+                   "endSec": round(word["end"], 3), "tone": tone}
+                  for word, tone in zip(span, classify_word_tones(chunk))]
+        start = max(0., span[0]["start"] - .02)
+        end = min(total_duration, span[-1]["end"] + .05)
+        if cursor < len(timeline):
+            end = min(end, max(span[-1]["end"], timeline[cursor]["start"] - .02))
+        if bursts:
+            start = max(start, bursts[-1]["endSec"])
+        bursts.append({"startSec": round(start, 3), "endSec": round(end, 3), "words": tokens})
     return bursts
 
 
@@ -1203,7 +1077,8 @@ def prepare_normalized_shot(
     - Planos Cinemáticos Flow (render_mode='flow'): aplica Ken Burns suave (o punch-in) + LUT editorial unificada.
     """
     is_infographic = (shot_info.get("render_mode") in ("infographic", "remotion"))
-    has_valid_raw = raw_mp4.exists() and raw_mp4.stat().st_size > 25_000
+    raw_duration = flow_video_duration(raw_mp4)
+    has_valid_raw = raw_duration > 0
     still_img = None if has_valid_raw else _find_still_image_for_shot(raw_mp4)
     fps = 24
 
@@ -1243,14 +1118,9 @@ def prepare_normalized_shot(
             input_flags = ["-loop", "1", "-i", str(still_img)]
         else:
             trim_flags: List[str] = []
-            if start_trim > 0.05:
-                try:
-                    raw_dur = probe_duration(raw_mp4)
-                    safe_trim = min(start_trim, max(0.0, raw_dur - 1.5))
-                    if safe_trim > 0.05:
-                        trim_flags = ["-ss", f"{safe_trim:.2f}"]
-                except Exception:
-                    trim_flags = []
+            safe_trim = min(start_trim, max(0.0, raw_duration - 1.5))
+            if safe_trim > 0.05:
+                trim_flags = ["-ss", f"{safe_trim:.2f}"]
             input_flags = ["-stream_loop", "-1", *trim_flags, "-i", str(raw_mp4)]
 
         cmd = [
@@ -1531,12 +1401,12 @@ def _render_two_pass_loudnorm(
     master_m4a: Path,
 ) -> None:
     """
-    Ejecuta masterización EBU R128 en 2 pasadas (`linear=true`) para clavar exactamente
-    -14.0 LUFS / -1.0 dBTP sin artefactos de bombeo en voz, con fallback limpio a 1 pasada.
+    Masterización EBU R128 con objetivo de -14.8 LUFS y límite de -1.5 dBTP.
+    En tomas sin una medición finita se utiliza una sola pasada.
     """
     pass1_fc = ";".join([
         *fc_parts,
-        f"{raw_label}loudnorm=I=-14.0:TP=-1.5:LRA=7:print_format=json[aout]",
+        f"{raw_label}loudnorm=I=-14.8:TP=-1.5:LRA=7:print_format=json[aout]",
     ])
     cmd_p1 = [
         "ffmpeg", "-y",
@@ -1552,20 +1422,20 @@ def _render_two_pass_loudnorm(
         matches = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", p1.stdout or "", re.DOTALL)
         if matches:
             parsed = json.loads(matches[-1])
-            if all(k in parsed for k in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")):
+            if all(math.isfinite(float(parsed[k])) for k in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")):
                 measured = parsed
     except Exception:
         measured = None
 
     if measured:
         ln_filter = (
-            f"{raw_label}loudnorm=I=-14.0:TP=-1.5:LRA=7:"
+            f"{raw_label}loudnorm=I=-14.8:TP=-1.5:LRA=7:"
             f"measured_I={measured['input_i']}:measured_TP={measured['input_tp']}:"
             f"measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}:"
             f"offset={measured['target_offset']}:linear=true:print_format=summary[aout]"
         )
     else:
-        ln_filter = f"{raw_label}loudnorm=I=-14.0:TP=-1.5:LRA=7[aout]"
+        ln_filter = f"{raw_label}loudnorm=I=-14.8:TP=-1.5:LRA=7[aout]"
 
     pass2_fc = ";".join([*fc_parts, ln_filter])
     cmd_p2 = [
@@ -1616,7 +1486,7 @@ def synthesize_broadcast_audio_master(
        y caída musical dramática (`music_drop_window`) en el beat de revelación.
     3. Paleta de SFX diegéticos contextuales (`sfx_events`: boom, riser, paper, highlighter, click)
        o fallback legado si no se provee `sfx_events`.
-    4. Masterización EBU R128 de 2 pasadas a -14.0 LUFS en estéreo espacial 48kHz.
+    4. Masterización EBU R128 de 2 pasadas a -14.8 LUFS en estéreo espacial 48kHz.
     """
     assets_dir = ROOT_DIR / "audio_assets"
     full_ost: Optional[Path] = None
@@ -1770,7 +1640,7 @@ def synthesize_broadcast_audio_master(
         else:
             fc_parts.append(f"[voice_main][bg_ducked]amix=inputs=2:duration=first:normalize=0[mixed]")
 
-        log(f"Mezclando diseño sonoro editorial + Epidemic Sound ({music_label}) con loudnorm 2 pasadas (-14.0 LUFS)...")
+        log(f"Mezclando diseño sonoro editorial + Epidemic Sound ({music_label}) con loudnorm 2 pasadas (-14.8 LUFS)...")
         _render_two_pass_loudnorm(inputs, fc_parts, "[mixed]", total_dur, master_m4a)
         return
 
@@ -1849,7 +1719,7 @@ def verify_final_master(mp4_path: Path) -> Dict[str, Any]:
 def _scene_source_hash() -> str:
     engine_dir = Path(__file__).resolve().parents[1] / "motion_engine"
     digest = hashlib.sha256()
-    paths = [engine_dir / "package-lock.json", engine_dir / "render_batch.mjs"]
+    paths = [engine_dir / name for name in ("package.json", "package-lock.json", "render_batch.mjs", "MigaCamera.mjs")]
     for folder in ("src", "public"):
         paths.extend(sorted((engine_dir / folder).rglob("*")))
     for path in paths:
@@ -1985,7 +1855,8 @@ def build_remotion_master_timeline_props(
         zoom_dir = "in" if idx % 2 == 0 else "out"
 
         raw_mp4 = shots_dir / f"{sid}.mp4"
-        has_valid_raw = raw_mp4.exists() and raw_mp4.stat().st_size > 25_000
+        raw_duration = flow_video_duration(raw_mp4)
+        has_valid_raw = raw_duration > 0
         still_img = None if has_valid_raw else _find_still_image_for_shot(raw_mp4)
         is_infographic = s_obj.get("render_mode") in ("infographic", "remotion")
 
@@ -2065,10 +1936,6 @@ def build_remotion_master_timeline_props(
                 "zoomDirection": zoom_dir,
             })
         elif has_valid_raw:
-            try:
-                raw_dur = probe_duration(raw_mp4)
-            except Exception:
-                raw_dur = 6.0
             master_beats.append({
                 "beatId": str(b.get("beat_id") or f"B{idx + 1:02d}"),
                 "shotId": sid,
@@ -2077,7 +1944,7 @@ def build_remotion_master_timeline_props(
                 "transitionIn": transition_in,
                 "renderKind": "flow_video",
                 "mediaUrl": to_remotion_local_media(raw_mp4),
-                "rawDurationSec": round(max(1.5, raw_dur), 3),
+                "rawDurationSec": round(raw_duration, 3),
                 "startTrimSec": round(float(b.get("start_trim") or 0.0), 3),
                 "punchIn": punch_in,
                 "zoomDirection": zoom_dir,
@@ -2178,10 +2045,19 @@ def assemble_final_video(
 ) -> Path:
     from original_episode import assemble, VisualCorrectionRequired
     try:
-        return assemble(delivery_dir, _assemble_legacy_video, render_engine)
+        return assemble(delivery_dir, _assemble_legacy_video, render_engine, force_rebuild=force_rebuild, clean_cache=clean_cache)
     except VisualCorrectionRequired:
         print("[REVISIÓN] Rediseñando el montaje tras la inspección visual.", flush=True)
-    return assemble(delivery_dir, _assemble_legacy_video, render_engine)
+        try:
+            from whatsapp_monitor import update_live_progress
+            update_live_progress({
+                "progress_pct": 50,
+                "phase": "3/3 Ajustando encuadres tras revisión visual",
+                "step_detail": "Rediseñando planos señalados por la auditoría visual",
+            })
+        except Exception:
+            pass
+    return assemble(delivery_dir, _assemble_legacy_video, render_engine, force_rebuild=force_rebuild, clean_cache=clean_cache)
 
 
 def _assemble_legacy_video(
@@ -2287,7 +2163,7 @@ def _assemble_legacy_video(
     story_metrics = meta.get("story_metrics") or {}
     dissolve_times = [b["start_sec"] for b in aligned_beats if b.get("transition_in") == "dissolve"]
 
-    # Construir ventana Music Drop + paleta SFX diegética y mezclar audio (-14.0 LUFS) en FFmpeg
+    # Construir ventana Music Drop + paleta SFX diegética y mezclar audio (-14.8 LUFS) en FFmpeg
     drop_beat = next((b for b in aligned_beats if b.get("music_drop")), None)
     music_drop_window: Optional[Tuple[float, float]] = None
     if drop_beat:
@@ -2315,7 +2191,7 @@ def _assemble_legacy_video(
     audio_manifest_path = work_dir / "audio_cache_manifest.json"
     v_stat = voice_mp3.stat()
     audio_hash = hashlib.sha256(json.dumps({
-        "version": "veritasium_audio_v9_pe_ost",
+        "version": "veritasium_audio_v10_pe_ost",
         "voice_size": v_stat.st_size,
         "voice_mtime_ns": v_stat.st_mtime_ns,
         "genre": genre,
@@ -2332,9 +2208,9 @@ def _assemble_legacy_video(
             audio_cached = False
 
     if audio_cached:
-        log("2/4 [CACHÉ] Audio masterizado -14.0 LUFS reutilizado desde caché modular.")
+        log("2/4 [CACHÉ] Audio masterizado -14.8 LUFS reutilizado desde caché modular.")
     else:
-        log("2/4 Sintetizando banda sonora Epidemic Sound + Music Drop + SFX diegéticos (-14.0 LUFS)...")
+        log("2/4 Sintetizando banda sonora Epidemic Sound + Music Drop + SFX diegéticos (-14.8 LUFS)...")
         synthesize_broadcast_audio_master(
             voice_mp3,
             total_dur,
@@ -2457,7 +2333,7 @@ def _assemble_legacy_video(
                     except Exception:
                         pass
             if remotion_ok and remotion_visual_mp4.exists() and remotion_visual_mp4.stat().st_size > 50_000:
-                log("4/4 [MUX] Uniendo vídeo maestro Remotion + audio -14.0 LUFS sin recodificar (-c:v copy -c:a copy)...")
+                log("4/4 [MUX] Uniendo vídeo maestro Remotion + audio -14.8 LUFS sin recodificar (-c:v copy -c:a copy)...")
                 cmd_mux = [
                     "ffmpeg", "-y",
                     "-i", str(remotion_visual_mp4),
@@ -2521,7 +2397,7 @@ def _assemble_legacy_video(
             if not use_cache:
                 reused_all_clips = False
                 is_infographic = (s_obj.get("render_mode") in ("infographic", "remotion"))
-                has_valid_raw = raw_mp4.exists() and raw_mp4.stat().st_size > 25_000
+                has_valid_raw = flow_video_duration(raw_mp4) > 0
                 has_still = False if has_valid_raw else (_find_still_image_for_shot(raw_mp4) is not None)
                 if HAS_REMOTION and (is_infographic or (not has_valid_raw and not has_still)) and _is_remotion_tech_shot(s_obj, s_idx):
                     beat_shot = dict(s_obj)
@@ -2634,6 +2510,10 @@ def _assemble_legacy_video(
 
     try:
         meta["render_engine"] = "remotion_master_v1" if rendered_master_via_remotion else "ffmpeg_nle_fallback"
+        if rendered_master_via_remotion:
+            meta["caption_bursts"] = caption_bursts
+        else:
+            meta.pop("caption_bursts", None)
         meta["beat_timeline"] = aligned_beats
         meta["max_sync_delta_sec"] = round(max_sync_delta, 3)
         meta["music_drop_window"] = list(music_drop_window) if music_drop_window else None
