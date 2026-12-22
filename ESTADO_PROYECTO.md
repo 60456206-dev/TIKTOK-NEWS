@@ -4,6 +4,10 @@ Actualizado el 22 de diciembre de 2026.
 
 ## TikTok Radar · Producción del 22 de diciembre
 
+**Voz de Karlo. B elegida.** El usuario respondió «1», primera opción del selector. Mantener el español claro de Puck con la entonación italiana de B también al explicar. Usar expresiones italianas breves y hacer las preguntas y la explicación en español. [Voz sola](referencias_tiktok/acento_karlo/italiano/Karlo_cucharas_B.mp3) y [mezcla](referencias_tiktok/acento_karlo/italiano/mezcla/B/Karlo_cucharas_B_mezcla.mp3).
+
+**Integración local verificada.** Los episodios nuevos de la serie usan el [saludo de B](audio_assets/Karlo_presentacion_Puck_IT_B.wav) «Ciao, amici! Soy Karlo.» de 2,72 s y una pausa de 0,12 s. Los guiones anteriores conservan su saludo. Se probó el montaje con la grabación B en las dos copias locales. En cada una pasaron 260 pruebas de Python y 31 del bot. Queda por escuchar una síntesis nueva, ya que B combina varias tomas. Servidor verificado por su clave SSH. Sin envíos.
+
 **Nevera de Karlo. Generado, revisado y enviado. Pendiente de aceptación.** «¿Adónde va el calor de la nevera?» se desarrolla en un puesto de batidos. AWS conserva el máster `cb4dd7334c32…` y la portada `b9e46b9aea88…` en `entregas/2026-12-22_EDU_INGENIERIA_MENTE_V4/`. WhatsApp confirmó ambos adjuntos a las 08:55 UTC, con dos acuses de servidor. Sin publicación en TikTok.
 
 **Prueba asistida.** Se corrigió el borrador que mezclaba dos experimentos y se diseñaron 15 planos para la locución de Puck de 70,89 s. El auditor recomienda conservar el montaje y la portada. Sin repeticiones frente a 31 másteres. En SH05 el líquido baja 163 px y la marca queda fija. El QC dio 90/100 por dos tramos con poco movimiento en SH02. En el primero la flecha se mueve 140 px y en el segundo se mantienen las opciones durante 1,38 s.
@@ -16,9 +20,9 @@ Actualizado el 22 de diciembre de 2026.
 
 **Museo ferroviario V5. Rechazado por el usuario.** El 22 de diciembre a las 03:45 UTC WhatsApp confirmó el vídeo y la portada. La revisión manual solicitada encontró la pista tardía y cambios de marcas y de objeto. Conservar el original `d19673f079a3…` en `~/TIKTOK-NEWS/entregas/2026-12-22_EDU_ESPACIO_PARADOJAS_V5` y su respaldo. El QC dio 75/100 por 12 intervalos con poco movimiento.
 
-**Motor sincronizado.** Las versiones del motor en Codespace, GitHub y AWS corresponden a `PRUEBA-CLI` (`786435b`) y `TIKTOK-NEWS` (`bca508e`). Verificados 158 archivos por instalación, incluidos los audios excluidos de Git. Pasaron 257 pruebas Python y 31 del bot en cada entorno. El auditor vuelve a pedir pruebas si una aprobación invierte los planos. Conserva cualquier objeción real. Bot vinculado tras el reinicio. Falta verificar un episodio desde el arranque programado hasta los dos acuses sin intervención. Las dos versiones de la carretera siguen pendientes de ajustes.
+**Sincronización anterior al cambio de voz.** Las versiones del motor en Codespace, GitHub y AWS corresponden a `PRUEBA-CLI` (`786435b`) y `TIKTOK-NEWS` (`bca508e`). Verificados 158 archivos por instalación, incluidos los audios excluidos de Git. Pasaron 257 pruebas Python y 31 del bot en cada entorno. El auditor vuelve a pedir pruebas si una aprobación invierte los planos. Conserva cualquier objeción real. Bot vinculado tras el reinicio. Falta verificar un episodio desde el arranque programado hasta los dos acuses sin intervención. Las dos versiones de la carretera siguen pendientes de ajustes.
 
-**Archivos.** Producción en `ubuntu@18.222.181.132`, carpeta `~/TIKTOK-NEWS`. Fuentes y registros de R3 en `~/.local/state/tiktok-radar/despliegues/karlo-juguete-20261222-R2/llegada/`. Los del museo están en `sync-20261222-oI6VqI30/` dentro del mismo directorio de despliegues.
+**Archivos.** Producción en `ubuntu@18.220.172.102`, carpeta `~/TIKTOK-NEWS`. Fuentes y registros de R3 en `~/.local/state/tiktok-radar/despliegues/karlo-juguete-20261222-R2/llegada/`. Los del museo están en `sync-20261222-oI6VqI30/` dentro del mismo directorio de despliegues.
 
 ## TikTok Radar · Descubrimiento, voz y animación de Karlo
 
