@@ -12,6 +12,7 @@ import tempfile
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
+from textwrap import shorten
 
 from PIL import Image, ImageDraw, ImageFont
 from audio_generator import VOICE_PROFILE, read_voice_profile
@@ -105,6 +106,47 @@ def restore_visual_retry(delivery, destination, work, voice_name, source_sha, sc
     return packet, None
 
 
+def visual_rejection_reason(review, destination):
+    """El motivo general puede describir una portada aprobada."""
+    rows = review.get("planos", [])
+    hidden = [row for row in rows if row.get("visible") is False]
+    failures = {}
+    for row in hidden or rows:
+        if row.get("visible") is False:
+            detail = row.get("observacion") or "No se distingue la acción."
+        elif row.get("demostracion_clara") is False:
+            detail = row.get("evidencia_observada") or "Demostración poco clara."
+        elif row.get("lugar_visible") is False:
+            detail = row.get("detalle_lugar") or "No se distingue el lugar."
+        elif row.get("reaccion_posterior") is False:
+            detail = "No se aprecia la reacción después del resultado."
+        elif row.get("incidencias"):
+            detail = row["incidencias"][0]
+        else:
+            continue
+        failures[row.get("id") or "plano sin identificar"] = detail
+
+    issues = []
+    if failures:
+        issues.append("Revisar " + ", ".join(failures) + ".")
+    if review.get("escenario_reconocible") is False:
+        issues.append("Escenario irreconocible.")
+    if review.get("apertura_con_accion") is False:
+        issues.append("Apertura sin acción.")
+    if failures:
+        shot, detail = next(iter(failures.items()))
+        issues.append(f"{shot} — {detail}")
+    elif review.get("escenario_reconocible") is False and review.get("observacion_escenario"):
+        issues.append(review["observacion_escenario"])
+    elif review.get("repeticiones"):
+        issues.append(f"Repetición de plano o lugar — {review['repeticiones'][0]}")
+    elif review.get("portada_legible") is False:
+        issues.append("Portada ilegible. " + (review.get("motivo") or ""))
+    if not issues:
+        return review.get("motivo") or f"La revisión visual pide ajustes: {destination.name}"
+    return shorten(" ".join(issues), width=140, placeholder="…")
+
+
 def request_visual_correction(work, destination, meta, packet, review):
     staged = work / "_AJUSTES.tmp"
     save_json(staged, review)
@@ -119,7 +161,7 @@ def request_visual_correction(work, destination, meta, packet, review):
             saved.write(staged, "REVISION_VISUAL.json")
         os.replace(archive_path, packet)
     os.replace(staged, destination.with_name(destination.name + "_AJUSTES.json"))
-    raise VisualCorrectionRequired(review.get("motivo") or f"La revisión visual pide ajustes: {destination.name}")
+    raise VisualCorrectionRequired(visual_rejection_reason(review, destination))
 
 
 @contextmanager
@@ -188,6 +230,13 @@ def timed_beats(meta, words, duration):
         meta["beats"] = build_narrative_beat_sheet(
             meta["script"], meta.get("shots", []), news=meta, genre_label=meta["genre"]
         )
+    if meta.get("discovery"):
+        from karlo_experiment import apply_discovery
+        from caption_timing import script_spans
+        apply_discovery(meta["beats"], meta["discovery"], meta["script"])
+        script_spans(meta["script"], words, duration)
+        if len(words) != len(meta["script"].split()):
+            raise ValueError("El experimento requiere una marca de tiempo por palabra.")
     return align_beats_to_audio(meta["beats"], words, [], duration, meta["script"])
 
 
@@ -213,6 +262,7 @@ def describe_episode(directory, meta, scenes, beats):
                 "render_mode": "original_3d",
                 "action": scene["strategy"],
                 "location": scene.get("location", ""),
+                **({"experiment": scene["experiment"]} if scene.get("experiment") else {}),
                 **({"reactionAt": scene["reactionAt"]} if scene.get("reactionAt") is not None else {}),
                 "dur": beat["duration_sec"],
                 "sec": f"{beat['start_sec']:.2f}–{beat['end_sec']:.2f} s",
@@ -370,7 +420,7 @@ def assemble(delivery, legacy, render_engine, *, force_rebuild=False, clean_cach
                     shutil.copy2(source, work / source.name)
         voice = work / voice.name
         profile = meta.get("voice_profile", {}).copy()
-        for key in ("sha256", "body", "greeting", "coverage", "narration_gain"):
+        for key in ("sha256", "body", "greeting", "coverage", "narration_gain", "direction"):
             profile.pop(key, None)
         meta["voice_profile"] = {**profile, **read_voice_profile(voice)}
         save_json(work / "metadata.json", meta)
@@ -387,6 +437,11 @@ def assemble(delivery, legacy, render_engine, *, force_rebuild=False, clean_cach
         duration = probe_duration(voice)
         meta.update(duration_seconds=duration, is_monetizable=duration >= 60.1)
         beats = timed_beats(meta, words, duration)
+        cuts = [round(b["start_sec"] * 24) for b in beats] + [round(duration * 24)]
+        counts = [end - start for start, end in zip(cuts, cuts[1:])]
+        if meta.get("discovery"):
+            from karlo_experiment import validate_experiment
+            meta["beats"] = beats
         ids = [b["shot_id"] for b in beats]
         original = meta.get("visual_style") == "blocky_scholar_cinema" and not any(
             s.get("render_mode") == "flow" for s in meta.get("shots", [])
@@ -416,6 +471,12 @@ def assemble(delivery, legacy, render_engine, *, force_rebuild=False, clean_cach
                 scenes = read_json(authored)
                 if meta.get("serie") and (not meta.get("setting") or not all(s.get("location") for s in scenes)):
                     scenes = None
+                if scenes is not None and meta.get("discovery"):
+                    try:
+                        for scene, beat, frames in zip(scenes, beats, counts, strict=True):
+                            validate_experiment(scene, beat, words, frames)
+                    except (ValueError, KeyError, TypeError, IndexError):
+                        scenes = None
             if scenes is not None:
                 conflicts = strategy_conflicts(
                     [s["strategy"] for s in scenes],
@@ -435,9 +496,8 @@ def assemble(delivery, legacy, render_engine, *, force_rebuild=False, clean_cach
                     design_history = [*history, {"episode": "montaje rechazado", "shots": [rejected_shot],
                                                   "sha256": review["sha256_master"]}]
                 if meta.get("serie"):
-                    cuts = [round(b["start_sec"] * 24) for b in beats] + [round(duration * 24)]
                     scenes = design_scenes(meta, design_history, delivery / ".diseno_en_curso.json",
-                                           [end - start for start, end in zip(cuts, cuts[1:])])
+                                           counts, **({"marks": words} if meta.get("discovery") else {}))
                 else:
                     scenes = design_scenes(meta, design_history)
             if not scenes or len(scenes) != len(beats):

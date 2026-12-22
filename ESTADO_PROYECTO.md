@@ -1,6 +1,24 @@
 # Dónde nos quedamos
 
-Actualizado el 16 de diciembre de 2026.
+Actualizado el 22 de diciembre de 2026.
+
+## TikTok Radar · Retoma de producción del 22 de diciembre
+
+Identidad SSH comprobada en `ubuntu@18.222.181.132`. Cron ejecuta `~/TIKTOK-NEWS`. La carretera del 16 de diciembre quedó rechazada sin envío por acciones ausentes y escenario poco reconocible. Queda guardada para diagnóstico. WhatsApp pidió volver a vincular la sesión al arrancar el servidor.
+
+Se preparó el motor de descubrimiento de Karlo para la prueba de un episodio nuevo con envío tras revisión automática. La consola educativa asocia `CIENCIA` a paradojas. Los rechazos indican qué planos fallaron. El render admite elegir EGL por turno y el control de originalidad puede consultar además las huellas anteriores al reinicio. Respaldo e inventario en `~/.local/state/tiktok-radar/despliegues/sync-20261222-oI6VqI30/`.
+
+## TikTok Radar · Descubrimiento, voz y animación de Karlo
+
+Implementado en las dos copias locales. Karlo propone una predicción, hace una prueba, muestra el resultado, lo explica y plantea un reto. El auditor identifica la primera respuesta y cita los pasajes. Puck ajusta el ritmo y las pausas. Los movimientos de la maqueta se sincronizan con la voz y se revisan antes de la entrega. Pasaron 225 pruebas de Python y 28 del bot en cada copia. Los 34 archivos coinciden por SHA-256. Paquete local en `~/.local/state/tiktok-radar/despliegues/descubrimiento-20261216T2320/`. Pendientes GitHub y AWS.
+
+Muestras en `referencias_tiktok/balanza_descubrimiento/`. Voz de 66,01 s con 1,10 s entre palabras tras la predicción. Dos transcripciones oyen «cuelgo» por «cuelga». El control automático recomienda conservar el plano de 39 fotogramas por la inclinación y la reacción sincronizadas. Sin aceptación del usuario ni envío. Pelton solo se usó para probar el guion y el auditor.
+
+## TikTok Radar · Generación manual en AWS
+
+El 16 de diciembre a las 03:07 UTC arrancó en AUTO el episodio de la carretera, inicialmente sin envío. A las 03:09 llegó al 22 % con guion revisado y voz Puck. A las 03:24 el usuario pidió completar control de calidad y WhatsApp. SSH a `3.141.97.172` agotó el tiempo de espera al retomar. No se relanzó el turno.
+
+Al recuperar acceso, revisar el PID 21019 y `~/.local/state/tiktok-radar/manual-20261216T030736Z-AHlGWC/turno.log`. En `~/TIKTOK-NEWS/entregas/2026-12-16_EDU_ESPACIO_PARADOJAS/`, verificar máster, portada, dictamen automático y `WHATSAPP_RECIBO.json`. Completar solo los envíos aprobados sin acuse.
 
 ## TikTok Radar · Sincronización del motor
 
