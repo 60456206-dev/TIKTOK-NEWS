@@ -1,6 +1,10 @@
 # Dónde nos quedamos
 
-Actualizado el 22 de diciembre de 2026.
+Actualizado el 23 de diciembre de 2026.
+
+**Karlo · arquitectura elegida.** Blender 4.5 LTS para la actuación, maquetas EGL, gráficos y montaje en React con Remotion. FFmpeg integra la mezcla de voz y los subtítulos. El modo `hybrid` se guarda en los nuevos episodios. Los anteriores conservan su motor. Prueba en curso con la cocina de Karlo, las dos cucharas y la voz B.
+
+**Envíos.** WhatsApp confirmó el reenvío de «Karlo entre nubes» como archivo MP4 idéntico al original. Para cada episodio enviar solo el MP4 sin recomprimir, la portada como imagen y los hashtags junto al vídeo.
 
 ## TikTok Radar · Producción del 22 de diciembre
 

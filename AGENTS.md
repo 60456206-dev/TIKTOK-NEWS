@@ -21,6 +21,10 @@ Consta de 3 módulos principales en `tools/`:
   - Sonoridad integrada en torno a `-14.8 LUFS`.
 - **Cuidado de la Sesión `~/flow-profile`:** Nunca borrar las cookies de `~/flow-profile`. Solo limpiar archivos `SingletonLock`, `SingletonCookie` y `SingletonSocket` cuando no haya instancias activas de Chrome.
 
+## Envíos por WhatsApp
+
+Enviar el MP4 original como archivo para conservar sus bytes, la portada como imagen y los hashtags en el mensaje del vídeo. Usar /send-delivery para episodios revisados. En una prueba suelta conservar también el MP4 como archivo. Guardar el resto de materiales en el proyecto.
+
 ## Originalidad de los vídeos de TikTok Radar
 
 En TikTok Radar, el algoritmo revisa el montaje, los fotogramas y la portada. Usar su dictamen para entregar la versión o aplicar los ajustes señalados. La revisión visual manual de estos vídeos y sus imágenes se hace solo a petición expresa del usuario.
