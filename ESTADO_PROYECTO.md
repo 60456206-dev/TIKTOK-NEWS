@@ -1,6 +1,14 @@
 # Dónde nos quedamos
 
-Actualizado el 23 de diciembre de 2026.
+Actualizado el 24 de diciembre de 2026.
+
+**WhatsApp vinculado en el Codespace.** El 24 de diciembre a las 05:07 UTC se entregaron «¿Quién metió más canastas?» (89,75 s) y «¿Agua cuesta arriba?» (72,92 s). Revisados con 100/100 y pendientes de aceptación. Cuatro acuses de dispositivo, dos MP4 originales con hashtags y dos portadas. Un envío por vídeo. Tras reiniciar el Codespace, ejecutar `bash ../TIKTOK_RADAR/whatsapp_bot/codespace.sh` desde esta carpeta para reanudar el bot local de entregas. Los pedidos entrantes siguen a cargo de AWS.
+
+**Sincronización del 24 de diciembre.** Coinciden ambas copias locales del motor. Pasaron 272 pruebas de Python y 32 del bot por copia. Despliegue en AWS pendiente por falta de respuesta SSH de la última dirección registrada.
+
+**WhatsApp · acuerdo permanente.** Enviar sin pedir otra confirmación solo el vídeo final completo y cada versión final corregida tras la revisión. Verificar los acuses. Los planos, fragmentos, pruebas y borradores se quedan en el proyecto salvo petición expresa. El avance por plano se registra internamente.
+
+**Cucharas de Karlo · cierre corregido, revisado y enviado.** La versión de 74,625 s deja 1,98 s tras «pies». Karlo abre los brazos y guiña un ojo. Auditor favorable y control técnico 100/100. WhatsApp confirmó en el dispositivo el MP4 íntegro con hashtags y la portada como imagen. Copia en AWS en `entregas/2026-12-23_EDU_KARLO_COCINA_HIBRIDA_CIERRE/`. Original conservado. Pendiente de elección.
 
 **Karlo · arquitectura elegida.** Blender 4.5 LTS para la actuación, maquetas EGL, gráficos y montaje en React con Remotion. FFmpeg integra la mezcla de voz y los subtítulos. El modo `hybrid` se guarda en los nuevos episodios. Los anteriores conservan su motor.
 
